@@ -10,3 +10,23 @@ kind: Kustomization
 resources:
   - controller
   - ../admission
+
+# The Deployment and its metrics Service carry the names the kuberik Helm chart
+# gives them (rollout-controller, rollout-controller-metrics), not the
+# scaffold's rollout-controller-controller-manager[-metrics-service], so a
+# static install and a Helm install name the controller the same way.
+patches:
+  - target:
+      kind: Deployment
+      name: rollout-controller-controller-manager
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: rollout-controller
+  - target:
+      kind: Service
+      name: rollout-controller-controller-manager-metrics-service
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: rollout-controller-metrics
