@@ -166,7 +166,7 @@ make deploy IMG="rollout-controller:dev-local"
 
 # Patch the controller deployment to use init container for certificates
 echo "Patching controller deployment to setup certificates..."
-kubectl patch deployment -n rollout-controller-system rollout-controller-controller-manager --patch '
+kubectl patch deployment -n kuberik-system rollout-controller --patch '
 spec:
   template:
     spec:
