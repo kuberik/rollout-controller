@@ -4,6 +4,7 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/name: rollout-controller
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
     app.kubernetes.io/managed-by: kustomize
   name: rolloutgate-editor-role
 rules:
