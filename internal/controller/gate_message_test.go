@@ -59,6 +59,11 @@ func TestGateMessageShownWhileBlocking(t *testing.T) {
 	g.Expect(got["open"].Message).To(Equal("Gate is passing"), "a passing gate never shows its hold reason")
 	g.Expect(got["open"].NextChangeAt).To(BeNil())
 
+	// Nothing waiting: a leftover reason is not shown.
+	idle, _, _ := buildGateSummaries(gates[1:2], "app", nil, nil, nil)
+	g.Expect(idle[0].Message).To(Equal("Gate does not allow any release candidate"))
+	g.Expect(idle[0].NextChangeAt).To(BeNil())
+
 	// A bypassed gate says it was bypassed, not why it would hold.
 	sums, _, passing = buildGateSummaries(gates[:1], "app", cands, cands, &gateBypass{version: "v0.11.0"})
 	g.Expect(passing).To(BeTrue())
@@ -104,7 +109,9 @@ func TestHoldFirstDeploy(t *testing.T) {
 
 	shut := gate("freeze", func(x *rolloutv1alpha1.RolloutGate) { x.Spec.Passing = &closed })
 	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, nil)).To(BeEmpty())
-	g.Expect(tags(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v2"}))).To(Equal([]string{"v2", "v1"}), "a bypassed gate holds nothing")
+	g.Expect(tags(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v2"}))).To(Equal([]string{"v2"}), "a bypassed gate lets only the named build through")
+	g.Expect(tags(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v1", only: map[string]bool{"freeze": true}}))).To(Equal([]string{"v1"}), "never the newer build nobody named")
+	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v1", only: map[string]bool{"other": true}})).To(BeEmpty(), "a bypass of other gates does not open this one")
 	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v9"})).To(BeEmpty(), "bypass of a version not on offer is ignored")
 
 	cool := gate("cooldown", func(x *rolloutv1alpha1.RolloutGate) {

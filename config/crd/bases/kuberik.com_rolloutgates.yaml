@@ -112,6 +112,10 @@ spec:
             - passing
             - rolloutRef
             type: object
+            x-kubernetes-validations:
+            - message: holdFirstDeploy needs Deploy in appliesTo
+              rule: '!has(self.holdFirstDeploy) || !self.holdFirstDeploy || !has(self.appliesTo)
+                || ''Deploy'' in self.appliesTo'
           status:
             description: RolloutGateStatus defines the observed state of RolloutGate.
             properties:

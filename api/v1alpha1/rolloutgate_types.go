@@ -22,6 +22,7 @@ import (
 )
 
 // RolloutGateSpec defines the desired state of RolloutGate.
+// +kubebuilder:validation:XValidation:rule="!has(self.holdFirstDeploy) || !self.holdFirstDeploy || !has(self.appliesTo) || 'Deploy' in self.appliesTo",message="holdFirstDeploy needs Deploy in appliesTo"
 type RolloutGateSpec struct {
 	// +required
 	RolloutRef *corev1.LocalObjectReference `json:"rolloutRef"`

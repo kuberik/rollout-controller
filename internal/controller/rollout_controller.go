@@ -629,26 +629,17 @@ func (r *RolloutReconciler) evaluateGates(ctx context.Context, namespace string,
 	return gatedReleaseCandidates, gatesPassing, nil
 }
 
-// buildGateSummaries evaluates gates belonging to rolloutName and returns the
-// status summaries, the release candidates filtered by allowedVersions, and
-// whether all gates are passing.
-//
-// gates is a snapshot from a List() call against the cache's indexer, which
-// walks a Go map and is therefore not stable across calls even when the
-// underlying gate set hasn't changed. The returned summaries are always
-// sorted by gate name so that an unchanged gate set produces byte-identical
-// status regardless of the order gates arrived in — otherwise every
-// reconcile would write a status that differs only in order, churning
-// resourceVersion and every watcher of the Rollout.
 // holdFirstDeploy keeps the candidates every gate of rolloutName with
 // spec.holdFirstDeploy lets through: none while such a gate is not passing, and
-// only its allowedVersions when it lists them. A bypassed gate holds nothing.
+// only its allowedVersions when it lists them. A gate the bypass skips holds
+// nothing, but then only the bypass version may go.
 func holdFirstDeploy(gates []rolloutv1alpha1.RolloutGate, rolloutName string, cands []rolloutv1alpha1.VersionInfo, bypass *gateBypass) []rolloutv1alpha1.VersionInfo {
 	for _, g := range gates {
 		if !g.Spec.HoldFirstDeploy || g.Spec.RolloutRef == nil || g.Spec.RolloutRef.Name != rolloutName {
 			continue
 		}
 		if bypass != nil && bypass.skips(g.Name) && slices.ContainsFunc(cands, func(v rolloutv1alpha1.VersionInfo) bool { return v.Tag == bypass.version }) {
+			cands = slices.DeleteFunc(slices.Clone(cands), func(v rolloutv1alpha1.VersionInfo) bool { return v.Tag != bypass.version })
 			continue
 		}
 		if g.Spec.Passing != nil && !*g.Spec.Passing {
@@ -672,6 +663,17 @@ func blockingMessage(gate rolloutv1alpha1.RolloutGate, fallback string) string {
 	return fallback
 }
 
+// buildGateSummaries evaluates gates belonging to rolloutName and returns the
+// status summaries, the release candidates filtered by allowedVersions, and
+// whether all gates are passing.
+//
+// gates is a snapshot from a List() call against the cache's indexer, which
+// walks a Go map and is therefore not stable across calls even when the
+// underlying gate set hasn't changed. The returned summaries are always
+// sorted by gate name so that an unchanged gate set produces byte-identical
+// status regardless of the order gates arrived in — otherwise every
+// reconcile would write a status that differs only in order, churning
+// resourceVersion and every watcher of the Rollout.
 func buildGateSummaries(
 	gates []rolloutv1alpha1.RolloutGate,
 	rolloutName string,
@@ -724,9 +726,11 @@ func buildGateSummaries(
 						break
 					}
 				}
-				if !allowed {
+				if !allowed && len(releaseCandidates) > 0 {
 					summary.Message = blockingMessage(gate, "Gate does not allow any release candidate")
 					summary.NextChangeAt = gate.Spec.NextChangeAt
+				} else if !allowed {
+					summary.Message = "Gate does not allow any release candidate"
 				} else {
 					summary.Message = "Gate is passing"
 				}

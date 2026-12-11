@@ -1110,6 +1110,21 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(updatedRollout.Status.History[0].Version.Tag).To(Equal(version0_1_0))
 			})
 
+			It("should refuse holdFirstDeploy on a rollback-only gate", func() {
+				gate := &rolloutv1alpha1.RolloutGate{
+					ObjectMeta: metav1.ObjectMeta{Name: "rb-hold", Namespace: namespace},
+					Spec: rolloutv1alpha1.RolloutGateSpec{
+						RolloutRef:      &corev1.LocalObjectReference{Name: resourceName},
+						Passing:         k8sptr.To(false),
+						HoldFirstDeploy: true,
+						AppliesTo:       []rolloutv1alpha1.GateDirection{rolloutv1alpha1.GateDirectionRollback},
+					},
+				}
+				Expect(k8sClient.Create(ctx, gate)).NotTo(Succeed())
+				gate.Spec.AppliesTo = append(gate.Spec.AppliesTo, rolloutv1alpha1.GateDirectionDeploy)
+				Expect(k8sClient.Create(ctx, gate)).To(Succeed())
+			})
+
 			It("should let a named first deploy through a closed holdFirstDeploy gate", func() {
 				imagePolicy.Publish(version0_1_0)
 				gate := &rolloutv1alpha1.RolloutGate{
