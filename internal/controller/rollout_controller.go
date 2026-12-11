@@ -702,8 +702,11 @@ func buildGateSummaries(
 
 		if gate.Spec.Passing != nil && !*gate.Spec.Passing {
 			if !bypassed {
-				summary.Message = blockingMessage(gate, "Gate is not passing")
-				summary.NextChangeAt = gate.Spec.NextChangeAt
+				summary.Message = "Gate is not passing"
+				if len(releaseCandidates) > 0 {
+					summary.Message = blockingMessage(gate, summary.Message)
+					summary.NextChangeAt = gate.Spec.NextChangeAt
+				}
 				gatesPassing = false
 			}
 		} else if gate.Spec.AllowedVersions != nil {

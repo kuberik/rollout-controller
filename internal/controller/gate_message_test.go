@@ -63,6 +63,8 @@ func TestGateMessageShownWhileBlocking(t *testing.T) {
 	idle, _, _ := buildGateSummaries(gates[1:2], "app", nil, nil, nil)
 	g.Expect(idle[0].Message).To(Equal("Gate does not allow any release candidate"))
 	g.Expect(idle[0].NextChangeAt).To(BeNil())
+	idle, _, _ = buildGateSummaries(gates[:1], "app", nil, nil, nil)
+	g.Expect(idle[0].Message).To(Equal("Gate is not passing"))
 
 	// A bypassed gate says it was bypassed, not why it would hold.
 	sums, _, passing = buildGateSummaries(gates[:1], "app", cands, cands, &gateBypass{version: "v0.11.0"})
