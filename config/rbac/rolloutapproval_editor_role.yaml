@@ -1,3 +1,6 @@
+# Deliberately NOT aggregated into the built-in edit role: creating a
+# RolloutApproval approves a build. Use kuberik-rollout-approver instead.
+#
 # This rule is not used by the project rollout-controller itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
