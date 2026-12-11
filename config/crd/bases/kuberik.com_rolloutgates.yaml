@@ -64,6 +64,22 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: set
+              message:
+                description: |-
+                  Message says why the gate holds, in a sentence for people, e.g. "v0.11.0 is
+                  2 days old; allowed from 2026-12-18 14:00 UTC" or "Freeze for Black Friday".
+                  Whoever writes passing or allowedVersions writes it in the same update, so
+                  the reason never trails the decision. The Rollout shows it in
+                  status.gates[].message while the gate blocks.
+                maxLength: 1024
+                type: string
+              nextChangeAt:
+                description: |-
+                  NextChangeAt is when the gate's writer expects to change its decision, e.g.
+                  when the next held version becomes old enough. It is for display only: the
+                  Rollout does not act on it, and the writer still updates the gate then.
+                format: date-time
+                type: string
               passing:
                 default: true
                 description: Passing is true if the RolloutGate is passing.

@@ -1203,6 +1203,10 @@ func (in *RolloutGateSpec) DeepCopyInto(out *RolloutGateSpec) {
 			copy(*out, *in)
 		}
 	}
+	if in.NextChangeAt != nil {
+		in, out := &in.NextChangeAt, &out.NextChangeAt
+		*out = (*in).DeepCopy()
+	}
 	if in.AppliesTo != nil {
 		in, out := &in.AppliesTo, &out.AppliesTo
 		*out = make([]GateDirection, len(*in))
@@ -1247,6 +1251,10 @@ func (in *RolloutGateStatusSummary) DeepCopyInto(out *RolloutGateStatusSummary) 
 		in, out := &in.AllowedVersions, &out.AllowedVersions
 		*out = make([]string, len(*in))
 		copy(*out, *in)
+	}
+	if in.NextChangeAt != nil {
+		in, out := &in.NextChangeAt, &out.NextChangeAt
+		*out = (*in).DeepCopy()
 	}
 }
 

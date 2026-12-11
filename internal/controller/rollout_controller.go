@@ -631,6 +631,15 @@ func (r *RolloutReconciler) evaluateGates(ctx context.Context, namespace string,
 // status regardless of the order gates arrived in — otherwise every
 // reconcile would write a status that differs only in order, churning
 // resourceVersion and every watcher of the Rollout.
+// blockingMessage is the gate's own reason for holding, or fallback when the
+// gate's writer gave none.
+func blockingMessage(gate rolloutv1alpha1.RolloutGate, fallback string) string {
+	if gate.Spec.Message != "" {
+		return gate.Spec.Message
+	}
+	return fallback
+}
+
 func buildGateSummaries(
 	gates []rolloutv1alpha1.RolloutGate,
 	rolloutName string,
@@ -659,7 +668,8 @@ func buildGateSummaries(
 
 		if gate.Spec.Passing != nil && !*gate.Spec.Passing {
 			if !bypassed {
-				summary.Message = "Gate is not passing"
+				summary.Message = blockingMessage(gate, "Gate is not passing")
+				summary.NextChangeAt = gate.Spec.NextChangeAt
 				gatesPassing = false
 			}
 		} else if gate.Spec.AllowedVersions != nil {
@@ -683,7 +693,8 @@ func buildGateSummaries(
 					}
 				}
 				if !allowed {
-					summary.Message = "Gate does not allow any release candidate"
+					summary.Message = blockingMessage(gate, "Gate does not allow any release candidate")
+					summary.NextChangeAt = gate.Spec.NextChangeAt
 				} else {
 					summary.Message = "Gate is passing"
 				}

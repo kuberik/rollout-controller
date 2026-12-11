@@ -817,11 +817,17 @@ spec:
                         gates are marked.
                       type: boolean
                     message:
-                      description: Message is a message describing the status of the
-                        gate.
+                      description: |-
+                        Message describes the status of the gate. While the gate blocks it is the
+                        gate's spec.message when set.
                       type: string
                     name:
                       description: Name is the name of the gate.
+                      type: string
+                    nextChangeAt:
+                      description: NextChangeAt is the gate's spec.nextChangeAt while
+                        the gate blocks.
+                      format: date-time
                       type: string
                     passing:
                       description: Passing is true if the gate is passing, false if
