@@ -78,3 +78,41 @@ func TestRollbackGateGuardNamesGateMessage(t *testing.T) {
 	g.Expect(ok).To(BeFalse())
 	g.Expect(why).To(ContainSubstring("rollback gate freeze is not passing (Database migration in progress)"))
 }
+
+func TestHoldFirstDeploy(t *testing.T) {
+	g := NewWithT(t)
+	closed, open := false, true
+	cands := []rolloutv1alpha1.VersionInfo{{Tag: "v2"}, {Tag: "v1"}}
+	gate := func(name string, mut func(*rolloutv1alpha1.RolloutGate)) rolloutv1alpha1.RolloutGate {
+		return rbGate(name, func(x *rolloutv1alpha1.RolloutGate) {
+			x.Spec.AppliesTo = nil
+			x.Spec.HoldFirstDeploy = true
+			mut(x)
+		})
+	}
+	tags := func(v []rolloutv1alpha1.VersionInfo) []string {
+		out := []string{}
+		for _, x := range v {
+			out = append(out, x.Tag)
+		}
+		return out
+	}
+
+	g.Expect(tags(holdFirstDeploy(nil, "app", cands, nil))).To(Equal([]string{"v2", "v1"}), "no gates hold nothing")
+	plain := rbGate("plain", func(x *rolloutv1alpha1.RolloutGate) { x.Spec.Passing = &closed })
+	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{plain}, "app", cands, nil)).To(HaveLen(2), "gates without the flag keep the first-deploy exemption")
+
+	shut := gate("freeze", func(x *rolloutv1alpha1.RolloutGate) { x.Spec.Passing = &closed })
+	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, nil)).To(BeEmpty())
+	g.Expect(tags(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v2"}))).To(Equal([]string{"v2", "v1"}), "a bypassed gate holds nothing")
+	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{shut}, "app", cands, &gateBypass{version: "v9"})).To(BeEmpty(), "bypass of a version not on offer is ignored")
+
+	cool := gate("cooldown", func(x *rolloutv1alpha1.RolloutGate) {
+		x.Spec.Passing = &open
+		x.Spec.AllowedVersions = &[]string{"v1"}
+	})
+	g.Expect(tags(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{cool}, "app", cands, nil))).To(Equal([]string{"v1"}))
+	g.Expect(cands).To(HaveLen(2), "input is not modified")
+	other := gate("other", func(x *rolloutv1alpha1.RolloutGate) { x.Spec.RolloutRef.Name = "web"; x.Spec.Passing = &closed })
+	g.Expect(holdFirstDeploy([]rolloutv1alpha1.RolloutGate{other}, "app", cands, nil)).To(HaveLen(2), "another Rollout's gate")
+}

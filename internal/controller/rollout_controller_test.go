@@ -1073,6 +1073,65 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(updatedRollout.Status.History).To(HaveLen(1))
 				Expect(updatedRollout.Status.History[0].Version.Tag).To(Equal(version0_1_0))
 			})
+
+			It("should hold the first deploy behind a gate with holdFirstDeploy until it allows a version", func() {
+				imagePolicy.Publish(version0_1_0)
+				gate := &rolloutv1alpha1.RolloutGate{
+					ObjectMeta: metav1.ObjectMeta{Name: "cooldown", Namespace: namespace},
+					Spec: rolloutv1alpha1.RolloutGateSpec{
+						RolloutRef:      &corev1.LocalObjectReference{Name: resourceName},
+						Passing:         k8sptr.To(true),
+						AllowedVersions: &[]string{},
+						HoldFirstDeploy: true,
+						Message:         version0_1_0 + " is 2 days old; allowed from 2026-12-18 14:00 UTC",
+					},
+				}
+				Expect(k8sClient.Create(ctx, gate)).To(Succeed())
+
+				controllerReconciler := &RolloutReconciler{CatalogueAvailable: true, Client: k8sClient, Scheme: k8sClient.Scheme()}
+				_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				Expect(err).NotTo(HaveOccurred())
+
+				By("Verifying nothing was deployed and the gate says why")
+				updatedRollout := &rolloutv1alpha1.Rollout{}
+				Expect(k8sClient.Get(ctx, typeNamespacedName, updatedRollout)).To(Succeed())
+				Expect(updatedRollout.Status.History).To(BeEmpty())
+				Expect(updatedRollout.Status.Gates).To(HaveLen(1))
+				Expect(updatedRollout.Status.Gates[0].Message).To(Equal(gate.Spec.Message))
+
+				By("Allowing the version")
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(gate), gate)).To(Succeed())
+				gate.Spec.AllowedVersions = &[]string{version0_1_0}
+				Expect(k8sClient.Update(ctx, gate)).To(Succeed())
+				_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, typeNamespacedName, updatedRollout)).To(Succeed())
+				Expect(updatedRollout.Status.History).To(HaveLen(1))
+				Expect(updatedRollout.Status.History[0].Version.Tag).To(Equal(version0_1_0))
+			})
+
+			It("should let a named first deploy through a closed holdFirstDeploy gate", func() {
+				imagePolicy.Publish(version0_1_0)
+				gate := &rolloutv1alpha1.RolloutGate{
+					ObjectMeta: metav1.ObjectMeta{Name: "freeze", Namespace: namespace},
+					Spec: rolloutv1alpha1.RolloutGateSpec{
+						RolloutRef:      &corev1.LocalObjectReference{Name: resourceName},
+						Passing:         k8sptr.To(false),
+						HoldFirstDeploy: true,
+					},
+				}
+				Expect(k8sClient.Create(ctx, gate)).To(Succeed())
+				ro := &rolloutv1alpha1.Rollout{}
+				Expect(k8sClient.Get(ctx, typeNamespacedName, ro)).To(Succeed())
+				ro.Spec.WantedVersion = k8sptr.To(version0_1_0)
+				Expect(k8sClient.Update(ctx, ro)).To(Succeed())
+
+				controllerReconciler := &RolloutReconciler{CatalogueAvailable: true, Client: k8sClient, Scheme: k8sClient.Scheme()}
+				_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, typeNamespacedName, ro)).To(Succeed())
+				Expect(ro.Status.History).To(HaveLen(1))
+			})
 		})
 
 		When("performing the first deploy with an unhealthy health check", func() {

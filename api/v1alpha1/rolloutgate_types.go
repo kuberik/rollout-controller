@@ -50,6 +50,14 @@ type RolloutGateSpec struct {
 	// +optional
 	NextChangeAt *metav1.Time `json:"nextChangeAt,omitempty"`
 
+	// HoldFirstDeploy makes the gate apply to a Rollout's first deploy too. A
+	// Rollout with no history normally deploys whatever gates say, so it always
+	// reaches an initial version; with this set the gate's passing and
+	// allowedVersions hold the first deploy like any other. A deploy someone
+	// names (wantedVersion, force-deploy, bypass-gates) is not held.
+	// +optional
+	HoldFirstDeploy bool `json:"holdFirstDeploy,omitempty"`
+
 	// AppliesTo says which moves the gate decides: Deploy (moving forward to a
 	// new release, the only direction before this field existed) and/or Rollback
 	// (an automatic rollback to an earlier build). Unset means Deploy only, so

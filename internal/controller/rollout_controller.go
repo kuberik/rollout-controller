@@ -297,8 +297,17 @@ func (r *RolloutReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 
-	// On first deploy, fall back to raw release candidates if gates filtered them all out.
-	if len(rollout.Status.History) == 0 && len(gatedReleaseCandidates) == 0 {
+	// On first deploy, fall back to raw release candidates if gates filtered them all out,
+	// except what a gate that holds first deploys does not allow.
+	if len(rollout.Status.History) == 0 && !r.hasManualDeployment(&rollout) {
+		if len(gatedReleaseCandidates) == 0 {
+			gatedReleaseCandidates = releaseCandidates
+		}
+		gatedReleaseCandidates = holdFirstDeploy(sliceGates, rollout.Name, gatedReleaseCandidates, gateBypassOf(&rollout))
+		if len(gatedReleaseCandidates) == 0 {
+			return ctrl.Result{}, nil // a first-deploy gate holds; status already updated
+		}
+	} else if len(rollout.Status.History) == 0 && len(gatedReleaseCandidates) == 0 {
 		gatedReleaseCandidates = releaseCandidates
 	}
 
@@ -631,6 +640,29 @@ func (r *RolloutReconciler) evaluateGates(ctx context.Context, namespace string,
 // status regardless of the order gates arrived in — otherwise every
 // reconcile would write a status that differs only in order, churning
 // resourceVersion and every watcher of the Rollout.
+// holdFirstDeploy keeps the candidates every gate of rolloutName with
+// spec.holdFirstDeploy lets through: none while such a gate is not passing, and
+// only its allowedVersions when it lists them. A bypassed gate holds nothing.
+func holdFirstDeploy(gates []rolloutv1alpha1.RolloutGate, rolloutName string, cands []rolloutv1alpha1.VersionInfo, bypass *gateBypass) []rolloutv1alpha1.VersionInfo {
+	for _, g := range gates {
+		if !g.Spec.HoldFirstDeploy || g.Spec.RolloutRef == nil || g.Spec.RolloutRef.Name != rolloutName {
+			continue
+		}
+		if bypass != nil && bypass.skips(g.Name) && slices.ContainsFunc(cands, func(v rolloutv1alpha1.VersionInfo) bool { return v.Tag == bypass.version }) {
+			continue
+		}
+		if g.Spec.Passing != nil && !*g.Spec.Passing {
+			return nil
+		}
+		if g.Spec.AllowedVersions != nil {
+			cands = slices.DeleteFunc(slices.Clone(cands), func(v rolloutv1alpha1.VersionInfo) bool {
+				return !slices.Contains(*g.Spec.AllowedVersions, v.Tag)
+			})
+		}
+	}
+	return cands
+}
+
 // blockingMessage is the gate's own reason for holding, or fallback when the
 // gate's writer gave none.
 func blockingMessage(gate rolloutv1alpha1.RolloutGate, fallback string) string {
