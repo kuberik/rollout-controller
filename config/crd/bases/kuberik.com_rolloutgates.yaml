@@ -64,14 +64,6 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: set
-              holdFirstDeploy:
-                description: |-
-                  HoldFirstDeploy makes the gate apply to a Rollout's first deploy too. A
-                  Rollout with no history normally deploys whatever gates say, so it always
-                  reaches an initial version; with this set the gate's passing and
-                  allowedVersions hold the first deploy like any other. A deploy someone
-                  names (wantedVersion, force-deploy, bypass-gates) is not held.
-                type: boolean
               message:
                 description: |-
                   Message says why the gate holds, in a sentence for people, e.g. "v0.11.0 is
@@ -112,10 +104,6 @@ spec:
             - passing
             - rolloutRef
             type: object
-            x-kubernetes-validations:
-            - message: holdFirstDeploy needs Deploy in appliesTo
-              rule: '!has(self.holdFirstDeploy) || !self.holdFirstDeploy || !has(self.appliesTo)
-                || ''Deploy'' in self.appliesTo'
           status:
             description: RolloutGateStatus defines the observed state of RolloutGate.
             properties:

@@ -22,7 +22,6 @@ import (
 )
 
 // RolloutGateSpec defines the desired state of RolloutGate.
-// +kubebuilder:validation:XValidation:rule="!has(self.holdFirstDeploy) || !self.holdFirstDeploy || !has(self.appliesTo) || 'Deploy' in self.appliesTo",message="holdFirstDeploy needs Deploy in appliesTo"
 type RolloutGateSpec struct {
 	// +required
 	RolloutRef *corev1.LocalObjectReference `json:"rolloutRef"`
@@ -50,14 +49,6 @@ type RolloutGateSpec struct {
 	// Rollout does not act on it, and the writer still updates the gate then.
 	// +optional
 	NextChangeAt *metav1.Time `json:"nextChangeAt,omitempty"`
-
-	// HoldFirstDeploy makes the gate apply to a Rollout's first deploy too. A
-	// Rollout with no history normally deploys whatever gates say, so it always
-	// reaches an initial version; with this set the gate's passing and
-	// allowedVersions hold the first deploy like any other. A deploy someone
-	// names (wantedVersion, force-deploy, bypass-gates) is not held.
-	// +optional
-	HoldFirstDeploy bool `json:"holdFirstDeploy,omitempty"`
 
 	// AppliesTo says which moves the gate decides: Deploy (moving forward to a
 	// new release, the only direction before this field existed) and/or Rollback
