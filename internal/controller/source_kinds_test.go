@@ -71,6 +71,15 @@ var _ = Describe("Release source kinds", func() {
 		u := unstructuredKind(kind)
 		u.SetNamespace(ns)
 		u.SetName(name)
+		if kind == "HTTPReleaseSource" {
+			Expect(unstructured.SetNestedField(u.Object, "https://example.com/feed.json", "spec", "url")).To(Succeed())
+			Expect(unstructured.SetNestedField(u.Object, "body.releases", "spec", "releases")).To(Succeed())
+			Expect(unstructured.SetNestedField(u.Object, "asc", "spec", "policy", "alphabetical", "order")).To(Succeed())
+		}
+		if kind == "OCIReleaseSource" {
+			Expect(unstructured.SetNestedField(u.Object, "ghcr.io/org/app", "spec", "image")).To(Succeed())
+			Expect(unstructured.SetNestedField(u.Object, "asc", "spec", "policy", "alphabetical", "order")).To(Succeed())
+		}
 		if kind == "ReleaseSource" { // the deprecated CRD still requires spec
 			Expect(unstructured.SetNestedField(u.Object, "ghcr.io/org/app", "spec", "oci", "image")).To(Succeed())
 			Expect(unstructured.SetNestedField(u.Object, "asc", "spec", "oci", "policy", "alphabetical", "order")).To(Succeed())

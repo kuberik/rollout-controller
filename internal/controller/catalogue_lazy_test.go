@@ -204,6 +204,9 @@ var _ = Describe("Catalogue CRDs that appear after the manager started", func() 
 		src := unstructuredKind("HTTPReleaseSource")
 		src.SetNamespace(ns.Name)
 		src.SetName("eks")
+		Expect(unstructured.SetNestedField(src.Object, "https://example.com/feed.json", "spec", "url")).To(Succeed())
+		Expect(unstructured.SetNestedField(src.Object, "body.releases", "spec", "releases")).To(Succeed())
+		Expect(unstructured.SetNestedField(src.Object, "asc", "spec", "policy", "alphabetical", "order")).To(Succeed())
 		Expect(c2.Create(ctx, src)).To(Succeed())
 		Expect(unstructured.SetNestedField(src.Object, map[string]interface{}{
 			"count": int64(1), "newest": map[string]interface{}{"tag": "1.30"},

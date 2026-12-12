@@ -148,6 +148,10 @@ type resolvedSource struct {
 // catalogue that does not hold the deployed tag yet yields no candidates).
 // Until then a Ready ReleaseSource of the same name is used, if any. The two
 // catalogues are never mixed: slices are read from the resolved kind alone.
+//
+// The backfill gate is for OCIReleaseSource only: it exists to choose between
+// the new kind and the deprecated fallback, and HTTPReleaseSource has no
+// fallback to choose against, so a Ready HTTP source is used as it is.
 func resolveSource(ctx context.Context, c client.Reader, namespace string, ref *rolloutv1alpha1.ReleaseSourceReference) (resolvedSource, error) {
 	kind, name := sourceKindOf(ref), ref.Name
 	src, found, notInstalled, err := readSource(ctx, c, namespace, kind, name)
