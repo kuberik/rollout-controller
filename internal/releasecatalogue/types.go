@@ -74,14 +74,14 @@ func addKnownTypes(s *runtime.Scheme) error {
 // SourceStatus is the part of a release source's status that consumers read
 // (the source contract): the same shape on every source kind.
 type SourceStatus struct {
-	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
-	Newest             *ReleaseRef        `json:"newest,omitempty"`
-	Count              int32              `json:"count,omitempty"`
+	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
+	Newest             *ReleaseRef `json:"newest,omitempty"`
+	Count              int32       `json:"count,omitempty"`
 	// BackfillComplete is true once the source has listed its upstream at least
 	// once and admitted everything the retention window keeps.
-	BackfillComplete bool `json:"backfillComplete,omitempty"`
-	Artifact           *ArtifactMetadata  `json:"artifact,omitempty"`
-	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+	BackfillComplete bool               `json:"backfillComplete,omitempty"`
+	Artifact         *ArtifactMetadata  `json:"artifact,omitempty"`
+	Conditions       []metav1.Condition `json:"conditions,omitempty"`
 }
 
 type ReleaseRef struct {

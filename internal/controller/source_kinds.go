@@ -6,6 +6,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -167,7 +168,7 @@ func resolveSource(ctx context.Context, c client.Reader, namespace string, ref *
 			"%s %s/%s does not exist; create it or fix spec.releaseSourceRef", kind, namespace, name)}
 	case !src.ready:
 		res = resolvedSource{reason: reasonSourceNotReady, message: fmt.Sprintf(
-			"%s %s/%s is not Ready; see its status conditions", kind, namespace, name)}
+			"%s %s/%s is not Ready%s", kind, namespace, name, readyDetail(src.status.Conditions))}
 	case kind == releasecatalogue.KindOCIReleaseSource && !src.status.BackfillComplete:
 		res = resolvedSource{reason: reasonSourceNotReady, message: fmt.Sprintf(
 			"waiting for %s %s/%s to finish its first listing", kind, namespace, name)}
@@ -185,4 +186,20 @@ func resolveSource(ctx context.Context, c client.Reader, namespace string, ref *
 		return resolvedSource{src: old, deprecated: true}, nil
 	}
 	return res, nil
+}
+
+// readyDetail renders the source's own Ready condition as " (Reason: message)",
+// so a pause explains itself whatever the source reports. Without a Ready
+// condition it points at the status.
+func readyDetail(conds []metav1.Condition) string {
+	c := meta.FindStatusCondition(conds, "Ready")
+	switch {
+	case c == nil:
+		return "; it has no Ready condition yet"
+	case c.Message == "":
+		return fmt.Sprintf(" (%s)", c.Reason)
+	case c.Reason == "":
+		return fmt.Sprintf(" (%s)", c.Message)
+	}
+	return fmt.Sprintf(" (%s: %s)", c.Reason, c.Message)
 }

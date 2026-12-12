@@ -261,6 +261,12 @@ var _ = Describe("Release source kinds", func() {
 			Expect(sourceReadyCond(ro).Reason).To(Equal(reasonSourceNotFound))
 			Expect(sourceReadyCond(ro).Message).To(ContainSubstring("OCIReleaseSource " + ns + "/api does not exist"))
 
+			By("a source that is not Ready explains itself with its own Ready condition")
+			source("OCIReleaseSource", "api", false, false, "new2", 3)
+			ro = reconcileRollout("app")
+			Expect(sourceReadyCond(ro).Reason).To(Equal(reasonSourceNotReady))
+			Expect(sourceReadyCond(ro).Message).To(Equal("OCIReleaseSource " + ns + "/api is not Ready (Test: test)"))
+
 			source("ReleaseSource", "web", true, true, "old1", 2)
 			rollout("web", &rolloutv1alpha1.ReleaseSourceReference{Kind: "HTTPReleaseSource", Name: "web"})
 			ro = reconcileRollout("web")
