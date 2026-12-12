@@ -888,7 +888,7 @@ func (r *RolloutReconciler) evaluateHealthChecks(ctx context.Context, namespace 
 //   - PreviousBakeFailed: the prior entry didn't succeed (e.g. mid-rollback).
 //   - DeployedWithUnhealthyHealthChecks: manual deploy issued while any health check
 //     was already Unhealthy (deploy-during-incident).
-func (r *RolloutReconciler) setBakeFailureDisabledForNewDeploy(ctx context.Context, rollout *rolloutv1alpha1.Rollout, log logr.Logger) {
+func (r *RolloutReconciler) setBakeFailureDisabledForNewDeploy(ctx context.Context, rollout *rolloutv1alpha1.Rollout, wantedRelease string, log logr.Logger) {
 	cond := metav1.Condition{
 		Type:               rolloutv1alpha1.RolloutBakeFailureDisabled,
 		Status:             metav1.ConditionFalse,
@@ -900,7 +900,7 @@ func (r *RolloutReconciler) setBakeFailureDisabledForNewDeploy(ctx context.Conte
 		*rollout.Status.History[0].BakeStatus != rolloutv1alpha1.BakeStatusSucceeded {
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = "PreviousBakeFailed"
-		cond.Message = "Previous deployment failed. Health check failures will not fail this deployment."
+		cond.Message = previousBakeMessage(*rollout.Status.History[0].BakeStatus, wantedRelease)
 	} else if r.hasManualDeployment(rollout) {
 		hcs, err := r.listHealthChecks(ctx, rollout.Namespace, rollout)
 		if err != nil {
@@ -918,6 +918,27 @@ func (r *RolloutReconciler) setBakeFailureDisabledForNewDeploy(ctx context.Conte
 	}
 
 	meta.SetStatusCondition(&rollout.Status.Conditions, cond)
+}
+
+// previousBakeMessage words the BakeFailureDisabled message for the prior entry. A
+// cancelled bake was superseded by this deploy; it did not fail.
+func previousBakeMessage(prev, wantedRelease string) string {
+	if prev == rolloutv1alpha1.BakeStatusCancelled {
+		return fmt.Sprintf("Previous deployment was superseded by version %s. Health check failures will not fail this deployment.", wantedRelease)
+	}
+	return "Previous deployment failed. Health check failures will not fail this deployment."
+}
+
+const readyWaitingForBakeSummary = "Waiting for health checks to become healthy before starting bake"
+
+// refreshReadyMessageOnBakeStart replaces the stale "waiting before starting bake"
+// summary in the Ready message once the bake has started.
+func refreshReadyMessageOnBakeStart(rollout *rolloutv1alpha1.Rollout) {
+	cond := meta.FindStatusCondition(rollout.Status.Conditions, rolloutv1alpha1.RolloutReady)
+	if cond == nil || cond.Reason != "RolloutSucceeded" || !strings.HasSuffix(cond.Message, readyWaitingForBakeSummary) {
+		return
+	}
+	cond.Message = strings.TrimSuffix(cond.Message, readyWaitingForBakeSummary) + "Bake started, monitoring for errors"
 }
 
 // setDeploymentBlockedCondition sets DeploymentBlocked based on health-check state.
@@ -1154,7 +1175,7 @@ func (r *RolloutReconciler) deployRelease(ctx context.Context, rollout *rolloutv
 
 	// Set BakeFailureDisabled before creating the new entry so it can read the current
 	// (about-to-become-previous) entry's BakeStatus. Persists for the entry's lifetime.
-	r.setBakeFailureDisabledForNewDeploy(ctx, rollout, log)
+	r.setBakeFailureDisabledForNewDeploy(ctx, rollout, wantedRelease, log)
 
 	// A partial bypass (bypass-gates-only) leaves the other gates, approval
 	// gates included, in force, so their approval is still recorded.
@@ -1991,7 +2012,7 @@ func (r *RolloutReconciler) getBakeStatusSummary(rollout *rolloutv1alpha1.Rollou
 
 	switch *entry.BakeStatus {
 	case rolloutv1alpha1.BakeStatusDeploying:
-		return "Waiting for health checks to become healthy before starting bake"
+		return readyWaitingForBakeSummary
 	case rolloutv1alpha1.BakeStatusInProgress:
 		if entry.BakeStartTime != nil {
 			if entry.BakeHoldStartTime != nil {
