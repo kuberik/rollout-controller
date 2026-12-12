@@ -170,7 +170,7 @@ func resolveSource(ctx context.Context, c client.Reader, namespace string, ref *
 			"%s %s/%s is not Ready; see its status conditions", kind, namespace, name)}
 	case kind == releasecatalogue.KindOCIReleaseSource && !src.status.BackfillComplete:
 		res = resolvedSource{reason: reasonSourceNotReady, message: fmt.Sprintf(
-			"waiting for %s %s to finish its first listing", kind, name)}
+			"waiting for %s %s/%s to finish its first listing", kind, namespace, name)}
 	default:
 		return resolvedSource{src: src}, nil
 	}

@@ -250,7 +250,7 @@ var _ = Describe("Release source kinds", func() {
 			ro := reconcileRollout("app")
 			Expect(sourceReadyCond(ro).Status).To(Equal(metav1.ConditionFalse))
 			Expect(sourceReadyCond(ro).Reason).To(Equal(reasonSourceNotReady))
-			Expect(sourceReadyCond(ro).Message).To(Equal("waiting for OCIReleaseSource api to finish its first listing"))
+			Expect(sourceReadyCond(ro).Message).To(Equal("waiting for OCIReleaseSource " + ns + "/api to finish its first listing"))
 			Expect(ro.Status.ReleaseSource.Kind).To(Equal("OCIReleaseSource"))
 			Expect(ro.Status.ReleaseSource.Ready).To(BeFalse())
 		})
