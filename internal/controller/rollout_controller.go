@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	k8sptr "k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -90,6 +91,9 @@ type RolloutReconciler struct {
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutdependencies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutapprovals,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=healthchecks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kuberik.com,resources=cooldownpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kuberik.com,resources=clustercooldownpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releasesources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releaseslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=ocirepositories,verbs=get;list;watch;update;patch
@@ -455,6 +459,12 @@ func (r *RolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&rolloutv1alpha1.HealthCheck{},
 			handler.EnqueueRequestsFromMapFunc(r.findRolloutsForHealthCheck),
 		).
+		// A policy that selects a Rollout holds its deploys until its gate exists
+		// (GatePending); the policy and the namespace labels it selects by wake it.
+		Watches(&rolloutv1alpha1.CooldownPolicy{}, handler.EnqueueRequestsFromMapFunc(r.rolloutsForCooldownPolicy)).
+		Watches(&rolloutv1alpha1.ClusterCooldownPolicy{}, handler.EnqueueRequestsFromMapFunc(r.rolloutsForCooldownPolicy)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.rolloutsInNamespace),
+			builder.WithPredicates(namespaceLabelsChanged)).
 		Named("rollout").
 		Build(r)
 	if err != nil {
@@ -598,6 +608,23 @@ func (r *RolloutReconciler) evaluateGates(ctx context.Context, namespace string,
 		condStatus = metav1.ConditionFalse
 		condReason = "NoAllowedVersions"
 		condMsg = "No release candidates are allowed by all gates"
+	}
+
+	// A cooldown policy selects this Rollout but has not written its gate yet:
+	// an automatic deploy would pass an absent gate. First deploys, manual
+	// deploys and bypasses are never held.
+	if condStatus == metav1.ConditionTrue && !bypassEnabled && len(releaseCandidates) > 0 &&
+		len(rollout.Status.History) > 0 && !r.hasManualDeployment(rollout) {
+		pending, err := pendingCooldownPolicies(ctx, r.Client, rollout, gateList.Items)
+		if err != nil {
+			return nil, false, errors.Join(err, r.updateRolloutStatusOnError(ctx, rollout, "GateListFailed", err.Error()))
+		}
+		if len(pending) > 0 {
+			condStatus = metav1.ConditionFalse
+			condReason = reasonGatePending
+			condMsg = gatePendingMessage(pending)
+			gatesPassing = false
+		}
 	}
 
 	meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{

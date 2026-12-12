@@ -326,6 +326,22 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterApprovalPolicy")
 		os.Exit(1)
 	}
+	if err := (&controller.CooldownPolicyReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Clock:  controller.RealClock{},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "CooldownPolicy")
+		os.Exit(1)
+	}
+	if err := (&controller.ClusterCooldownPolicyReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Clock:  controller.RealClock{},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ClusterCooldownPolicy")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if metricsCertWatcher != nil {
@@ -372,6 +388,8 @@ func requiredKinds() []client.Object {
 		&kuberikcomv1alpha1.RolloutSchedule{},
 		&kuberikcomv1alpha1.ClusterRolloutSchedule{},
 		&kuberikcomv1alpha1.RolloutDependency{},
+		&kuberikcomv1alpha1.CooldownPolicy{},
+		&kuberikcomv1alpha1.ClusterCooldownPolicy{},
 		&kustomizev1.Kustomization{},
 	}
 }
