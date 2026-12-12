@@ -105,9 +105,18 @@ func (t *approvalPolicyTarget) policyLabels() map[string]string {
 // matchingRollouts returns the Rollouts the policy selects, excluding those
 // being deleted or living in a terminating namespace.
 func (t *approvalPolicyTarget) matchingRollouts(ctx context.Context, c client.Client) ([]rolloutv1alpha1.Rollout, error) {
-	opts := []client.ListOption{client.MatchingLabelsSelector{Selector: t.rolloutSelector}}
-	if !t.cluster() {
-		opts = append(opts, client.InNamespace(t.namespace))
+	return listSelectedRollouts(ctx, c, t.namespace, t.rolloutSelector, t.namespaceSelector)
+}
+
+// listSelectedRollouts returns the Rollouts rolloutSelector selects: in
+// namespace, or, when namespace is empty (a cluster policy), in every namespace
+// namespaceSelector admits. Rollouts being deleted and terminating namespaces
+// are left out.
+func listSelectedRollouts(ctx context.Context, c client.Client, namespace string, rolloutSelector, namespaceSelector labels.Selector) ([]rolloutv1alpha1.Rollout, error) {
+	cluster := namespace == ""
+	opts := []client.ListOption{client.MatchingLabelsSelector{Selector: rolloutSelector}}
+	if !cluster {
+		opts = append(opts, client.InNamespace(namespace))
 	}
 	list := &rolloutv1alpha1.RolloutList{}
 	if err := c.List(ctx, list, opts...); err != nil {
@@ -115,7 +124,7 @@ func (t *approvalPolicyTarget) matchingRollouts(ctx context.Context, c client.Cl
 	}
 
 	var allowedNS map[string]bool
-	if t.cluster() {
+	if cluster {
 		nsList := &corev1.NamespaceList{}
 		if err := c.List(ctx, nsList); err != nil {
 			return nil, fmt.Errorf("list namespaces: %w", err)
@@ -123,7 +132,7 @@ func (t *approvalPolicyTarget) matchingRollouts(ctx context.Context, c client.Cl
 		allowedNS = make(map[string]bool, len(nsList.Items))
 		for i := range nsList.Items {
 			ns := &nsList.Items[i]
-			if ns.DeletionTimestamp.IsZero() && t.namespaceSelector.Matches(labels.Set(ns.Labels)) {
+			if ns.DeletionTimestamp.IsZero() && namespaceSelector.Matches(labels.Set(ns.Labels)) {
 				allowedNS[ns.Name] = true
 			}
 		}
@@ -135,7 +144,7 @@ func (t *approvalPolicyTarget) matchingRollouts(ctx context.Context, c client.Cl
 		if !ro.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if t.cluster() && !allowedNS[ro.Namespace] {
+		if cluster && !allowedNS[ro.Namespace] {
 			continue
 		}
 		out = append(out, ro)
