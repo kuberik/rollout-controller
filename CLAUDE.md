@@ -27,7 +27,7 @@ A Kubernetes controller for managing application rollouts with support for healt
 
 ## Key Features
 
-- **Release catalogue**: Reads releases from a release-controller ReleaseSource (`spec.releaseSourceRef`); the only release path
+- **Release catalogue**: Reads releases from a release-controller source (`spec.releaseSourceRef: {kind, name}`, kind `OCIReleaseSource` or `HTTPReleaseSource`, default `OCIReleaseSource`); the only release path
 - **Multiple Rollout Support**: Kustomizations can be managed by multiple rollouts using rollout-specific annotations
 - **Health Check Integration**: Monitor application health during rollouts
 - **Rollout Gates**: Control deployment progression with custom gates
@@ -103,8 +103,8 @@ spec:
 
 ### Release Workflow
 
-1. release-controller's ReleaseSource lists tags of an OCI repository (or reads a Flux ImagePolicy via `oci.imagePolicyRef`) into ReleaseSlices
-2. Rollout Controller reads the ReleaseSlice catalogue of `spec.releaseSourceRef`, writes `status.candidates` and `status.releaseSource`
+1. release-controller's OCIReleaseSource lists tags of an OCI repository (or reads a Flux ImagePolicy via `imagePolicyRef`), an HTTPReleaseSource fetches a feed, into ReleaseSlices labelled with the source name and kind
+2. Rollout Controller gets the source as unstructured (only `status.conditions[Ready]`, `newest`, `count`, `backfillComplete`, `artifact`; see `internal/controller/source_kinds.go`), reads the slices of that kind and name, writes `status.candidates` and `status.releaseSource` (with the resolved `kind`). A Ready `ReleaseSource` stands in for an `OCIReleaseSource` that is not Ready and `backfillComplete` yet (migration fallback, removed with the deprecated kind)
 3. Controller patches OCIRepository/Kustomization resources
 4. Flux reconciles changes and deploys
 
@@ -153,7 +153,7 @@ like `2024-01-15` into `2024.0.0`, which would satisfy every constraint ever
 written; an unparseable version blocks instead.
 
 The controller reads each consumer release's `requires` values from
-the ReleaseSlice catalogue of the consumer's `spec.releaseSourceRef`, compares
+the ReleaseSlice catalogue of the consumer's `spec.releaseSourceRef` (slices of the kind the consumer resolved, `status.releaseSource.kind`, else the spec's kind), compares
 them against the provider's contract versions, and admits a release only if its
 constraint holds for both the provider's running entry (`History[0]`) and its
 newest successfully baked entry. While a provider bakes a new version, or runs a
@@ -208,6 +208,7 @@ metadata:
   name: my-app-rollout
 spec:
   releaseSourceRef:
+    kind: OCIReleaseSource
     name: my-app-source
 
   versionHistoryLimit: 10
