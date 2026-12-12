@@ -54,7 +54,7 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		rollout = &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "bh-rollout", Namespace: namespace},
 			Spec: rolloutv1alpha1.RolloutSpec{
-				ReleaseSourceRef: &corev1.LocalObjectReference{Name: "bh-ip"},
+				ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "bh-ip"},
 				BakeTime:         bt,
 				DeployTimeout:    deployTimeout,
 				HealthCheckSelector: &rolloutv1alpha1.HealthCheckSelectorConfig{

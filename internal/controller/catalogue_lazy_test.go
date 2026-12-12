@@ -71,7 +71,7 @@ var _ = Describe("Catalogue CRDs that appear after the manager started", func() 
 		key := types.NamespacedName{Namespace: ns.Name, Name: "app"}
 		Expect(c2.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
-			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "src"}},
+			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "src"}},
 		})).To(Succeed())
 
 		reasonOf := func() string {
@@ -100,15 +100,16 @@ var _ = Describe("Catalogue CRDs that appear after the manager started", func() 
 		By("creating the ReleaseSource and a ReleaseSlice; only the new watches can drive the Rollout from here")
 		src := &unstructured.Unstructured{}
 		src.SetAPIVersion("kuberik.com/v1alpha1")
-		src.SetKind("ReleaseSource")
+		src.SetKind("OCIReleaseSource")
 		src.SetNamespace(ns.Name)
 		src.SetName("src")
-		Expect(unstructured.SetNestedField(src.Object, "ghcr.io/org/app", "spec", "oci", "image")).To(Succeed())
-		Expect(unstructured.SetNestedField(src.Object, "asc", "spec", "oci", "policy", "alphabetical", "order")).To(Succeed())
+		Expect(unstructured.SetNestedField(src.Object, "ghcr.io/org/app", "spec", "image")).To(Succeed())
+		Expect(unstructured.SetNestedField(src.Object, "asc", "spec", "policy", "alphabetical", "order")).To(Succeed())
 		Expect(c2.Create(ctx, src)).To(Succeed())
 		Expect(unstructured.SetNestedField(src.Object, map[string]interface{}{
-			"count":  int64(1),
-			"newest": map[string]interface{}{"tag": "r1"},
+			"count":            int64(1),
+			"backfillComplete": true,
+			"newest":           map[string]interface{}{"tag": "r1"},
 			"conditions": []interface{}{map[string]interface{}{
 				"type": "Ready", "status": "True", "reason": "Test", "message": "test",
 				"lastTransitionTime": metav1.Now().UTC().Format(time.RFC3339),
@@ -118,7 +119,7 @@ var _ = Describe("Catalogue CRDs that appear after the manager started", func() 
 		now := metav1.Now()
 		Expect(c2.Create(ctx, &releasecatalogue.ReleaseSlice{
 			ObjectMeta: metav1.ObjectMeta{Name: "src-00000", Namespace: ns.Name,
-				Labels: map[string]string{releasecatalogue.SourceLabel: "src"}},
+				Labels: map[string]string{releasecatalogue.SourceLabel: "src", releasecatalogue.SourceKindLabel: "OCIReleaseSource"}},
 			Source: "src",
 			Releases: []releasecatalogue.Release{{Tag: "r1", Sequence: 1,
 				Created: now, FirstSeen: now}},

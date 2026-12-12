@@ -420,7 +420,7 @@ func (r *RolloutDependencyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&kuberikcomv1alpha1.Rollout{},
 			handler.EnqueueRequestsFromMapFunc(r.findDependenciesForRollout),
 		)
-	r.CatalogueAvailable = catalogueCRDsInstalled(mgr.GetRESTMapper())
+	r.CatalogueAvailable = kindServed(mgr.GetRESTMapper(), releasecatalogue.KindReleaseSlice)
 	if r.CatalogueAvailable {
 		// For catalogue Rollouts the gate is evaluated over the consumer's catalogue, which
 		// can change (a repair, a new release) without the Rollout changing.
@@ -435,15 +435,13 @@ func (r *RolloutDependencyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	if r.CatalogueAvailable {
-		return nil
+	var pending []string
+	if !r.CatalogueAvailable {
+		pending = []string{releasecatalogue.KindReleaseSlice}
 	}
-	watches := newWatchSet()
-	return registerWhenCatalogueServed(mgr, "rolloutdependency", r.CatalogueDiscoveryInterval, func(context.Context) error {
-		if err := watches.ensure("ReleaseSlice", func() error {
-			return c.Watch(source.Kind[client.Object](mgr.GetCache(), &releasecatalogue.ReleaseSlice{},
-				handler.EnqueueRequestsFromMapFunc(r.findDependenciesForReleaseSlice)))
-		}); err != nil {
+	return registerWhenKindsServed(mgr, "rolloutdependency", r.CatalogueDiscoveryInterval, pending, func(context.Context, string) error {
+		if err := c.Watch(source.Kind[client.Object](mgr.GetCache(), &releasecatalogue.ReleaseSlice{},
+			handler.EnqueueRequestsFromMapFunc(r.findDependenciesForReleaseSlice))); err != nil {
 			return err
 		}
 		r.lateCatalogue.Store(true)
@@ -458,10 +456,7 @@ func (r *RolloutDependencyReconciler) findDependenciesForReleaseSlice(ctx contex
 	if !ok {
 		return nil
 	}
-	source := slice.Labels[releasecatalogue.SourceLabel]
-	if source == "" {
-		source = slice.Source
-	}
+	source, kind := releasecatalogue.SliceSource(slice), releasecatalogue.SliceKind(slice)
 	if source == "" {
 		return nil
 	}
@@ -472,7 +467,7 @@ func (r *RolloutDependencyReconciler) findDependenciesForReleaseSlice(ctx contex
 	}
 	consumers := map[string]bool{}
 	for _, ro := range rollouts.Items {
-		if ro.Spec.ReleaseSourceRef != nil && ro.Spec.ReleaseSourceRef.Name == source {
+		if rolloutUsesSource(&ro, kind, source) {
 			consumers[ro.Name] = true
 		}
 	}
@@ -533,6 +528,20 @@ func (r *RolloutDependencyReconciler) usesCatalogue(consumer *kuberikcomv1alpha1
 	return (r.CatalogueAvailable || r.lateCatalogue.Load()) && consumer.Spec.ReleaseSourceRef != nil && consumer.Spec.ReleaseSourceRef.Name != ""
 }
 
+// consumerSourceKind is the kind of the catalogue the consumer reads: the kind
+// the Rollout resolved (status.releaseSource.kind, which is ReleaseSource while
+// the deprecated kind stands in for an OCIReleaseSource), else the kind its
+// spec names.
+func consumerSourceKind(consumer *kuberikcomv1alpha1.Rollout) string {
+	want := sourceKindOf(consumer.Spec.ReleaseSourceRef)
+	st := consumer.Status.ReleaseSource
+	if st != nil && st.Name == consumer.Spec.ReleaseSourceRef.Name &&
+		(st.Kind == want || (want == releasecatalogue.KindOCIReleaseSource && st.Kind == releasecatalogue.KindReleaseSource)) {
+		return st.Kind
+	}
+	return want
+}
+
 // consumerReleases returns the releases to evaluate, oldest first: the
 // consumer's whole catalogue (merged and sorted from the informer cache)
 // restricted to releases newer than the deployed one, not just the K candidates
@@ -542,12 +551,11 @@ func (r *RolloutDependencyReconciler) consumerReleases(ctx context.Context, cons
 	if !r.usesCatalogue(consumer) {
 		return nil, nil
 	}
-	sliceList := &releasecatalogue.ReleaseSliceList{}
-	if err := r.List(ctx, sliceList, client.InNamespace(consumer.Namespace),
-		client.MatchingLabels{releasecatalogue.SourceLabel: consumer.Spec.ReleaseSourceRef.Name}); err != nil {
+	sliceList, err := listSlices(ctx, r.Client, consumer.Namespace, consumerSourceKind(consumer), consumer.Spec.ReleaseSourceRef.Name)
+	if err != nil {
 		return nil, err
 	}
-	cat := mergeSlices(sliceList.Items)
+	cat := mergeSlices(sliceList)
 	newer, err := cat.candidatesAfter(&consumer.Status) // newest first
 	if err != nil {
 		return nil, nil // empty catalogue: nothing to evaluate

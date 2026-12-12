@@ -147,7 +147,7 @@ var _ = Describe("Kustomization write path", func() {
 		for name, feed := range map[string]string{"a": "feed-a", "b": "feed-b"} {
 			Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-				Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: feed}},
+				Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: feed}},
 			})).To(Succeed())
 		}
 	})

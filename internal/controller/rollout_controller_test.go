@@ -85,7 +85,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef:    &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef:    &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:            bakeTime,
 					HealthCheckSelector: healthCheckSelector,
 				},
@@ -3336,7 +3336,7 @@ var _ = Describe("Rollout Controller", func() {
 					},
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 				},
 			}
@@ -3403,7 +3403,7 @@ var _ = Describe("Rollout Controller", func() {
 					},
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 				},
 				Status: rolloutv1alpha1.RolloutStatus{
@@ -3469,7 +3469,7 @@ var _ = Describe("Rollout Controller", func() {
 					},
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 				},
 				Status: rolloutv1alpha1.RolloutStatus{
@@ -3538,7 +3538,7 @@ var _ = Describe("Rollout Controller", func() {
 						Namespace: namespace,
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
@@ -3670,7 +3670,7 @@ var _ = Describe("Rollout Controller", func() {
 				r := &rolloutv1alpha1.Rollout{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 					},
 				}
@@ -3730,7 +3730,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
@@ -3823,7 +3823,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
 				}
@@ -3883,7 +3883,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						WantedVersion:    stringPtr("1.0.0"), // This should take priority
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
@@ -3944,7 +3944,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						WantedVersion:    stringPtr("1.0.0"),
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
@@ -4006,7 +4006,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
 				}
@@ -4063,7 +4063,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						WantedVersion:    stringPtr("1.0.0"),
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
@@ -4118,7 +4118,7 @@ var _ = Describe("Rollout Controller", func() {
 						Namespace: namespace,
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
 				}
@@ -4177,7 +4177,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
 				}
@@ -4237,7 +4237,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
 				}
@@ -4291,7 +4291,7 @@ var _ = Describe("Rollout Controller", func() {
 						},
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 						WantedVersion:    stringPtr("1.0.0"),
 					},
 					Status: rolloutv1alpha1.RolloutStatus{},
@@ -4342,7 +4342,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 				},
 			}
@@ -4430,7 +4430,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 				},
 			}
 			Expect(k8sClient.Create(ctx, customRollout)).To(Succeed())
@@ -4724,7 +4724,7 @@ var _ = Describe("Rollout Controller", func() {
 						Namespace: helperNamespace, // Use the helper test namespace
 					},
 					Spec: rolloutv1alpha1.RolloutSpec{
-						ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+						ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					},
 				}
 
@@ -5028,7 +5028,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 					DeployTimeout:    &metav1.Duration{Duration: 5 * time.Minute},
 				},
@@ -5223,7 +5223,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace1,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 				},
 			}
@@ -5579,7 +5579,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace1,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 					HealthCheckSelector: &rolloutv1alpha1.HealthCheckSelectorConfig{
 						Selector: &metav1.LabelSelector{
@@ -5599,7 +5599,7 @@ var _ = Describe("Rollout Controller", func() {
 					Namespace: namespace2,
 				},
 				Spec: rolloutv1alpha1.RolloutSpec{
-					ReleaseSourceRef: &corev1.LocalObjectReference{Name: "test-image-policy"},
+					ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "test-image-policy"},
 					BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 					HealthCheckSelector: &rolloutv1alpha1.HealthCheckSelectorConfig{
 						Selector: &metav1.LabelSelector{
@@ -5813,7 +5813,7 @@ var _ = Describe("Rollout gated by a RolloutDependency", func() {
 		rollout := &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 			Spec: rolloutv1alpha1.RolloutSpec{
-				ReleaseSourceRef: &corev1.LocalObjectReference{Name: name},
+				ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: name},
 			},
 		}
 		Expect(k8sClient.Create(ctx, rollout)).To(Succeed())

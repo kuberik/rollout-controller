@@ -1,23 +1,63 @@
-// Package releasecatalogue holds read-only Go mirrors of release-controller's
-// ReleaseSource and ReleaseSlice (kuberik.com/v1alpha1).
+// Package releasecatalogue holds the read side of release-controller's
+// catalogue (kuberik.com/v1alpha1): a typed mirror of ReleaseSlice and the
+// status shape every release source kind publishes.
 //
-// rollout-controller only reads these kinds. The package deliberately has no
-// +groupName marker so controller-gen never emits CRDs for it: release-controller
-// owns and installs them. Only the fields the reader needs are mirrored; unknown
-// fields are ignored on decode.
+// Sources are never typed here. OCIReleaseSource, HTTPReleaseSource and the
+// deprecated ReleaseSource are read as unstructured objects and only their
+// status (see SourceStatus) is decoded, the way Flux's Kustomization reads
+// status.artifact of whatever sourceRef.kind names. The package deliberately
+// has no +groupName marker so controller-gen never emits CRDs for it:
+// release-controller owns and installs them. Unknown fields are ignored on
+// decode.
 //
 // +kubebuilder:object:generate=true
 // +kubebuilder:skip
 package releasecatalogue
 
 import (
+	"encoding/json"
+	"fmt"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-// SourceLabel labels every ReleaseSlice with its ReleaseSource name.
-const SourceLabel = "kuberik.com/release-source"
+const (
+	// SourceLabel labels every ReleaseSlice with the name of the source that owns it.
+	SourceLabel = "kuberik.com/release-source"
+	// SourceKindLabel labels a ReleaseSlice with the kind of the source that
+	// owns it. Slices of the deprecated ReleaseSource have no such label.
+	SourceKindLabel = "kuberik.com/release-source-kind"
+
+	// Source kinds (all kuberik.com/v1alpha1).
+	KindOCIReleaseSource  = "OCIReleaseSource"
+	KindHTTPReleaseSource = "HTTPReleaseSource"
+	// KindReleaseSource is the deprecated kind that OCIReleaseSource replaces.
+	KindReleaseSource = "ReleaseSource"
+	KindReleaseSlice  = "ReleaseSlice"
+)
+
+// SourceKinds are the kinds a Rollout may name in spec.releaseSourceRef.kind.
+var SourceKinds = []string{KindOCIReleaseSource, KindHTTPReleaseSource}
+
+// SliceKind returns the kind of the source that owns the slice. A slice
+// without the kind label belongs to the deprecated ReleaseSource.
+func SliceKind(s *ReleaseSlice) string {
+	if k := s.Labels[SourceKindLabel]; k != "" {
+		return k
+	}
+	return KindReleaseSource
+}
+
+// SliceSource returns the name of the source that owns the slice.
+func SliceSource(s *ReleaseSlice) string {
+	if n := s.Labels[SourceLabel]; n != "" {
+		return n
+	}
+	return s.Source
+}
 
 var (
 	GroupVersion  = schema.GroupVersion{Group: "kuberik.com", Version: "v1alpha1"}
@@ -26,26 +66,20 @@ var (
 )
 
 func addKnownTypes(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion,
-		&ReleaseSource{}, &ReleaseSourceList{},
-		&ReleaseSlice{}, &ReleaseSliceList{})
+	s.AddKnownTypes(GroupVersion, &ReleaseSlice{}, &ReleaseSliceList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }
 
-// ReleaseSource mirrors the status of release-controller's ReleaseSource.
-// +kubebuilder:object:root=true
-type ReleaseSource struct {
-	metav1.TypeMeta   `json:",inline"`
-	metav1.ObjectMeta `json:"metadata,omitempty"`
-
-	Status ReleaseSourceStatus `json:"status,omitempty"`
-}
-
-type ReleaseSourceStatus struct {
+// SourceStatus is the part of a release source's status that consumers read
+// (the source contract): the same shape on every source kind.
+type SourceStatus struct {
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	Newest             *ReleaseRef        `json:"newest,omitempty"`
 	Count              int32              `json:"count,omitempty"`
+	// BackfillComplete is true once the source has listed its upstream at least
+	// once and admitted everything the retention window keeps.
+	BackfillComplete bool `json:"backfillComplete,omitempty"`
 	Artifact           *ArtifactMetadata  `json:"artifact,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 }
@@ -64,11 +98,24 @@ type ArtifactMetadata struct {
 	Description *string `json:"description,omitempty"`
 }
 
-// +kubebuilder:object:root=true
-type ReleaseSourceList struct {
-	metav1.TypeMeta `json:",inline"`
-	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []ReleaseSource `json:"items"`
+// StatusOf decodes the status of a release source read as unstructured.
+func StatusOf(u *unstructured.Unstructured) (SourceStatus, error) {
+	var st SourceStatus
+	raw, found, err := unstructured.NestedMap(u.Object, "status")
+	if err != nil {
+		return st, fmt.Errorf("%s %s/%s: status is not an object: %w", u.GetKind(), u.GetNamespace(), u.GetName(), err)
+	}
+	if !found {
+		return st, nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, fmt.Errorf("%s %s/%s: decoding status: %w", u.GetKind(), u.GetNamespace(), u.GetName(), err)
+	}
+	return st, nil
 }
 
 // ReleaseSlice mirrors release-controller's ReleaseSlice (no spec/status).

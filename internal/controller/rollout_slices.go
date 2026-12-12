@@ -19,7 +19,7 @@ import (
 )
 
 // Catalogue mode: a Rollout with spec.releaseSourceRef reads its releases from the
-// ReleaseSlice catalogue of the ReleaseSource named by spec.releaseSourceRef.
+// ReleaseSlice catalogue of the source (kind and name) named by spec.releaseSourceRef.
 // The contract follows the release-controller design: slices are read from the
 // informer cache, merged and ordered by sequence; nothing else is copied to status.
 
@@ -45,13 +45,13 @@ const (
 	legacyNoReleasesMessage = "No releases available"
 
 	messageImagePolicyIgnored = "spec.releasesImagePolicy is deprecated and ignored; it will be removed in the next release. " +
-		"Releases are read from the ReleaseSource named by spec.releaseSourceRef"
-	messageSourceRequired = "spec.releaseSourceRef is not set, so this Rollout has no releases. Create a ReleaseSource for the app " +
-		"and reference it from spec.releaseSourceRef; to migrate an existing Flux ImagePolicy, create a ReleaseSource with " +
-		"spec.oci.imagePolicyRef pointing at it"
+		"Releases are read from the release source named by spec.releaseSourceRef"
+	messageSourceRequired = "spec.releaseSourceRef is not set, so this Rollout has no releases. Create an OCIReleaseSource " +
+		"(or an HTTPReleaseSource) for the app and reference it from spec.releaseSourceRef; to migrate an existing Flux " +
+		"ImagePolicy, create an OCIReleaseSource with spec.imagePolicyRef pointing at it"
 )
 
-// catalogue is the merged, ordered view of a ReleaseSource's slices.
+// catalogue is the merged, ordered view of a release source's slices.
 type catalogue struct {
 	// releases is sorted oldest to newest by admission sequence (never by
 	// created), deduplicated by tag.
@@ -168,61 +168,60 @@ func mergeSlices(slicesIn []releasecatalogue.ReleaseSlice) *catalogue {
 	return c
 }
 
-// prepareSlices resolves the ReleaseSource and loads its catalogue. proceed is
-// false when the Rollout must not go on (status already written).
+// prepareSlices resolves the release source (resolveSource) and loads its
+// catalogue. proceed is false when the Rollout must not go on (status already
+// written).
 func (r *RolloutReconciler) prepareSlices(ctx context.Context, rollout *rolloutv1alpha1.Rollout, log logr.Logger) (cat *catalogue, proceed bool, err error) {
-	name := rollout.Spec.ReleaseSourceRef.Name
+	ref := rollout.Spec.ReleaseSourceRef
+	name := ref.Name
 
-	src := &releasecatalogue.ReleaseSource{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: rollout.Namespace, Name: name}, src); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return nil, false, err
-		}
-		return nil, false, r.blockOnSource(ctx, rollout, reasonSourceNotFound, fmt.Sprintf(
-			"ReleaseSource %s/%s does not exist; create it with spec.oci.image ... or fix spec.releaseSourceRef",
-			rollout.Namespace, name))
-	}
-	ready := meta.IsStatusConditionTrue(src.Status.Conditions, "Ready")
-	if !ready {
-		return nil, false, r.blockOnSource(ctx, rollout, reasonSourceNotReady, fmt.Sprintf(
-			"ReleaseSource %s/%s is not Ready; see its status conditions", rollout.Namespace, name))
-	}
-
-	sliceList := &releasecatalogue.ReleaseSliceList{}
-	if err := r.List(ctx, sliceList, client.InNamespace(rollout.Namespace),
-		client.MatchingLabels{releasecatalogue.SourceLabel: name}); err != nil {
+	res, err := resolveSource(ctx, r.sourceReader(), rollout.Namespace, ref)
+	if err != nil {
 		return nil, false, err
 	}
-	cat = mergeSlices(sliceList.Items)
+	if res.reason != "" {
+		return nil, false, r.blockOnSource(ctx, rollout, res.reason, res.message)
+	}
+	src := res.src
+
+	slicesOfSource, err := listSlices(ctx, r.Client, rollout.Namespace, src.kind, name)
+	if err != nil {
+		return nil, false, err
+	}
+	cat = mergeSlices(slicesOfSource)
 
 	newest := ""
-	if src.Status.Newest != nil {
-		newest = src.Status.Newest.Tag
+	if src.status.Newest != nil {
+		newest = src.status.Newest.Tag
 	}
-	ref := rollout.Status.ReleaseSource
-	if ref == nil || ref.Name != name || !ref.Ready || ref.Count != src.Status.Count || ref.Newest != newest {
+	cur := rollout.Status.ReleaseSource
+	if cur == nil || cur.Name != name || cur.Kind != src.kind || !cur.Ready || cur.Count != src.status.Count || cur.Newest != newest {
 		now := metav1.Now()
 		rollout.Status.ReleaseSource = &rolloutv1alpha1.ReleaseSourceStatusRef{
-			Name: name, Ready: true, Count: src.Status.Count, Newest: newest, ObservedAt: &now,
+			Kind: src.kind, Name: name, Ready: true, Count: src.status.Count, Newest: newest, ObservedAt: &now,
 		}
 	}
-	if a := src.Status.Artifact; a != nil {
+	if a := src.status.Artifact; a != nil {
 		rollout.Status.ArtifactType = a.Type
 		rollout.Status.Source = a.SourceURL
 		rollout.Status.Title = a.Title
 		rollout.Status.Description = a.Description
 	}
+	readyMessage := fmt.Sprintf("%s %s is ready", src.kind, name)
+	if res.deprecated {
+		readyMessage = fmt.Sprintf("using deprecated ReleaseSource %s; rename it to OCIReleaseSource", name)
+	}
 	meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
 		Type:    rolloutv1alpha1.RolloutReleaseSourceReady,
 		Status:  metav1.ConditionTrue,
 		Reason:  "ReleaseSourceReady",
-		Message: fmt.Sprintf("ReleaseSource %s is ready", name),
+		Message: readyMessage,
 	})
 	meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
 		Type:    rolloutv1alpha1.RolloutReleasesUpdated,
 		Status:  metav1.ConditionTrue,
 		Reason:  "ReleasesUpdated",
-		Message: "Releases were read from the ReleaseSource catalogue",
+		Message: fmt.Sprintf("Releases were read from the %s catalogue", src.kind),
 	})
 	if err := r.Status().Update(ctx, rollout); err != nil {
 		log.Error(err, "Failed to update release source status")
@@ -231,14 +230,25 @@ func (r *RolloutReconciler) prepareSlices(ctx context.Context, rollout *rolloutv
 	return cat, true, nil
 }
 
+// sourceReader returns what release sources are read through: the manager's
+// cache once SetupWithManager ran (the client reads unstructured objects
+// straight from the API server), else the client.
+func (r *RolloutReconciler) sourceReader() client.Reader {
+	if r.SourceReader != nil {
+		return r.SourceReader
+	}
+	return r.Client
+}
+
 // blockOnSource records ReleaseSourceReady=False, emits a Warning Event only on
 // transition into that reason, writes status and stops the reconcile. Other
 // status fields are left as they are.
 func (r *RolloutReconciler) blockOnSource(ctx context.Context, rollout *rolloutv1alpha1.Rollout, reason, message string) error {
 	if ref := rollout.Spec.ReleaseSourceRef; ref != nil && ref.Name != "" {
 		// status.releaseSource.ready mirrors the condition.
-		if rollout.Status.ReleaseSource == nil || rollout.Status.ReleaseSource.Name != ref.Name {
-			rollout.Status.ReleaseSource = &rolloutv1alpha1.ReleaseSourceStatusRef{Name: ref.Name}
+		if kind := sourceKindOf(ref); rollout.Status.ReleaseSource == nil || rollout.Status.ReleaseSource.Name != ref.Name ||
+			rollout.Status.ReleaseSource.Kind != kind {
+			rollout.Status.ReleaseSource = &rolloutv1alpha1.ReleaseSourceStatusRef{Kind: kind, Name: ref.Name}
 		}
 		if rollout.Status.ReleaseSource.Ready {
 			now := metav1.Now()
@@ -504,29 +514,19 @@ func (r *RolloutReconciler) versionInfoForDeploy(rollout *rolloutv1alpha1.Rollou
 	}
 	if r.Recorder != nil {
 		r.Recorder.Event(rollout, corev1.EventTypeWarning, "ReleaseNotInCatalogue",
-			fmt.Sprintf("Release %s is not in the ReleaseSource catalogue; recording the bare tag. Raise the source's retention or pin a catalogued tag.", tag))
+			fmt.Sprintf("Release %s is not in the release source's catalogue; recording the bare tag. Raise the source's retention or pin a catalogued tag.", tag))
 	}
 	return rolloutv1alpha1.VersionInfo{Tag: tag, MetadataUnresolved: true}
 }
 
 // --- watches -------------------------------------------------------------
 
-// findRolloutsForReleaseSource maps a ReleaseSource or ReleaseSlice to the
-// Rollouts whose spec.releaseSourceRef names its source.
+// findRolloutsForReleaseSource maps a release source (unstructured, any kind) or
+// a ReleaseSlice to the Rollouts whose spec.releaseSourceRef names its source,
+// by kind and name.
 func (r *RolloutReconciler) findRolloutsForReleaseSource(ctx context.Context, obj client.Object) []reconcile.Request {
-	var name string
-	switch o := obj.(type) {
-	case *releasecatalogue.ReleaseSource:
-		name = o.Name
-	case *releasecatalogue.ReleaseSlice:
-		name = o.Labels[releasecatalogue.SourceLabel]
-		if name == "" {
-			name = o.Source
-		}
-	default:
-		return nil
-	}
-	if name == "" {
+	kind, name := sourceKindAndName(obj)
+	if kind == "" || name == "" {
 		return nil
 	}
 	list := &rolloutv1alpha1.RolloutList{}
@@ -534,24 +534,18 @@ func (r *RolloutReconciler) findRolloutsForReleaseSource(ctx context.Context, ob
 		return nil
 	}
 	reqs := make([]reconcile.Request, 0, len(list.Items))
-	for _, ro := range list.Items {
-		if ro.Spec.ReleaseSourceRef == nil || ro.Spec.ReleaseSourceRef.Name != name {
-			continue
+	for i := range list.Items {
+		if rolloutUsesSource(&list.Items[i], kind, name) {
+			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 		}
-		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&ro)})
 	}
 	return reqs
 }
 
-// catalogueCRDsInstalled reports whether the ReleaseSource and ReleaseSlice
-// kinds are served by the cluster.
-func catalogueCRDsInstalled(mapper meta.RESTMapper) bool {
-	for _, kind := range []string{"ReleaseSource", "ReleaseSlice"} {
-		if _, err := mapper.RESTMapping(releasecatalogue.GroupVersion.WithKind(kind).GroupKind(), releasecatalogue.GroupVersion.Version); err != nil {
-			return false
-		}
-	}
-	return true
+// kindServed reports whether the cluster serves a kuberik.com kind.
+func kindServed(mapper meta.RESTMapper, kind string) bool {
+	_, err := mapper.RESTMapping(releasecatalogue.GroupVersion.WithKind(kind).GroupKind(), releasecatalogue.GroupVersion.Version)
+	return err == nil
 }
 
 // resolveReleases runs the release-source gate, consumes the retry annotation,
@@ -570,9 +564,9 @@ func (r *RolloutReconciler) resolveReleases(ctx context.Context, rollout *rollou
 		rollout.Status.Candidates = nil
 		rollout.Status.ReleaseSource = nil
 		return nil, nil, true, r.blockOnRelease(ctx, rollout, reasonCatalogueUnavailable, fmt.Sprintf(
-			"spec.releaseSourceRef is %q, but the release-controller CRDs (ReleaseSource, ReleaseSlice) are not installed, "+
+			"spec.releaseSourceRef is %s %q, but the release-controller CRDs (ReleaseSlice and the source kinds) are not installed, "+
 				"so no releases are read; install release-controller and this Rollout will pick it up",
-			rollout.Spec.ReleaseSourceRef.Name))
+			sourceKindOf(rollout.Spec.ReleaseSourceRef), rollout.Spec.ReleaseSourceRef.Name))
 	}
 	// The reasons set above no longer hold: drop them (Ready is rewritten by the
 	// next deploy or error; ReleasesUpdated by prepareSlices).
