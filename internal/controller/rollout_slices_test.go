@@ -100,19 +100,20 @@ var _ = Describe("Slices mode reader", func() {
 	createSource := func(name string, ready bool, count int, newest string) {
 		u := &unstructured.Unstructured{}
 		u.SetAPIVersion("kuberik.com/v1alpha1")
-		u.SetKind("ReleaseSource")
+		u.SetKind("OCIReleaseSource")
 		u.SetNamespace(ns)
 		u.SetName(name)
-		Expect(unstructured.SetNestedField(u.Object, "ghcr.io/org/app", "spec", "oci", "image")).To(Succeed())
-		Expect(unstructured.SetNestedField(u.Object, "asc", "spec", "oci", "policy", "alphabetical", "order")).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, "ghcr.io/org/app", "spec", "image")).To(Succeed())
+		Expect(unstructured.SetNestedField(u.Object, "asc", "spec", "policy", "alphabetical", "order")).To(Succeed())
 		Expect(k8sClient.Create(ctx, u)).To(Succeed())
 		status := "False"
 		if ready {
 			status = "True"
 		}
 		st := map[string]interface{}{
-			"count":  int64(count),
-			"newest": map[string]interface{}{"tag": newest},
+			"count":            int64(count),
+			"backfillComplete": true,
+			"newest":           map[string]interface{}{"tag": newest},
 			"artifact": map[string]interface{}{
 				"type": "application/vnd.test", "title": "App", "sourceURL": "https://example.com/app",
 			},
@@ -125,11 +126,23 @@ var _ = Describe("Slices mode reader", func() {
 		Expect(k8sClient.Status().Update(ctx, u)).To(Succeed())
 	}
 
+	// setSourceReady flips the Ready condition of the OCIReleaseSource name.
+	setSourceReady := func(name string, status metav1.ConditionStatus) {
+		src := unstructuredKind("OCIReleaseSource")
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, src)).To(Succeed())
+		conds, _, _ := unstructured.NestedSlice(src.Object, "status", "conditions")
+		for _, c := range conds {
+			c.(map[string]interface{})["status"] = string(status)
+		}
+		Expect(unstructured.SetNestedSlice(src.Object, conds, "status", "conditions")).To(Succeed())
+		Expect(k8sClient.Status().Update(ctx, src)).To(Succeed())
+	}
+
 	createSlice := func(source string, idx int, rels []testRel) {
 		s := &releasecatalogue.ReleaseSlice{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: fmt.Sprintf("%s-%05d", source, idx), Namespace: ns,
-				Labels: map[string]string{releasecatalogue.SourceLabel: source},
+				Labels: map[string]string{releasecatalogue.SourceLabel: source, releasecatalogue.SourceKindLabel: "OCIReleaseSource"},
 			},
 			Source:   source,
 			Releases: []releasecatalogue.Release{},
@@ -189,11 +202,11 @@ var _ = Describe("Slices mode reader", func() {
 			ro.Annotations = map[string]string{"rollout.kuberik.com/force-deploy": o.force}
 		}
 		if slices {
-			ro.Spec.ReleaseSourceRef = &corev1.LocalObjectReference{Name: "src"}
+			ro.Spec.ReleaseSourceRef = &rolloutv1alpha1.ReleaseSourceReference{Name: "src"}
 		} else {
 			// its own catalogue, named after the Rollout
 			catalogueOf(name, rels)
-			ro.Spec.ReleaseSourceRef = &corev1.LocalObjectReference{Name: name}
+			ro.Spec.ReleaseSourceRef = &rolloutv1alpha1.ReleaseSourceReference{Name: name}
 		}
 		Expect(k8sClient.Create(ctx, ro)).To(Succeed())
 
@@ -471,7 +484,7 @@ var _ = Describe("Slices mode reader", func() {
 		createSource("src", true, 2, "cons-1")
 		unresolved := releasecatalogue.ReleaseSlice{
 			ObjectMeta: metav1.ObjectMeta{Name: "src-00000", Namespace: ns,
-				Labels: map[string]string{releasecatalogue.SourceLabel: "src"}},
+				Labels: map[string]string{releasecatalogue.SourceLabel: "src", releasecatalogue.SourceKindLabel: "OCIReleaseSource"}},
 			Source: "src",
 		}
 		for i, r := range cons {
@@ -519,26 +532,27 @@ var _ = Describe("Slices mode reader", func() {
 		Expect(blockedNow()).To(BeEmpty())
 	})
 
-	DescribeTable("catalogueCRDsInstalled gates the catalogue watches on the RESTMapper",
-		func(kinds []string, want bool) {
+	DescribeTable("kindServed gates each watch on the RESTMapper",
+		func(served []string, kind string, want bool) {
 			m := meta.NewDefaultRESTMapper([]schema.GroupVersion{releasecatalogue.GroupVersion})
-			for _, k := range kinds {
+			for _, k := range served {
 				m.Add(releasecatalogue.GroupVersion.WithKind(k), meta.RESTScopeNamespace)
 			}
-			Expect(catalogueCRDsInstalled(m)).To(Equal(want))
+			Expect(kindServed(m, kind)).To(Equal(want))
 		},
-		Entry("no CRDs: manager setup must not require them", nil, false),
-		Entry("only ReleaseSource", []string{"ReleaseSource"}, false),
-		Entry("both", []string{"ReleaseSource", "ReleaseSlice"}, true),
+		Entry("no CRDs: manager setup must not require them", nil, "ReleaseSlice", false),
+		Entry("slices without sources", []string{"ReleaseSlice"}, "ReleaseSlice", true),
+		Entry("a kind that is not served", []string{"ReleaseSlice", "OCIReleaseSource"}, "HTTPReleaseSource", false),
+		Entry("each served kind on its own", []string{"ReleaseSlice", "OCIReleaseSource"}, "OCIReleaseSource", true),
 	)
 
 	It("serialises releasesImagePolicy as a value type, so a Go client leaving it zero still creates a Rollout", func() {
-		raw, err := json.Marshal(rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "src"}})
+		raw, err := json.Marshal(rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "src"}})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(raw)).To(ContainSubstring(`"releasesImagePolicy":{}`))
 		Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "goclient", Namespace: ns},
-			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "src"}},
+			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "src"}},
 		})).To(Succeed())
 	})
 
@@ -606,12 +620,12 @@ var _ = Describe("Slices mode reader", func() {
 		for _, n := range []string{"uses-a", "uses-a-too"} {
 			Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 				ObjectMeta: metav1.ObjectMeta{Name: n, Namespace: ns},
-				Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "a"}},
+				Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "a"}},
 			})).To(Succeed())
 		}
 		Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "uses-b", Namespace: ns},
-			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "b"}},
+			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "b"}},
 		})).To(Succeed())
 		Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: ns},
@@ -632,7 +646,11 @@ var _ = Describe("Slices mode reader", func() {
 			return names
 		}, 10*time.Second, 100*time.Millisecond).Should(ConsistOf("uses-a", "uses-a-too"))
 
-		src := &releasecatalogue.ReleaseSource{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: ns}}
+		src := &unstructured.Unstructured{}
+		src.SetAPIVersion("kuberik.com/v1alpha1")
+		src.SetKind("OCIReleaseSource")
+		src.SetName("b")
+		src.SetNamespace(ns)
 		Eventually(func() []reconcile.Request { return r.findRolloutsForReleaseSource(ctx, src) },
 			10*time.Second, 100*time.Millisecond).Should(HaveLen(1))
 		Expect(r.findRolloutsForReleaseSource(ctx, src)[0].Name).To(Equal("uses-b"))
@@ -651,12 +669,7 @@ var _ = Describe("Slices mode reader", func() {
 		Expect(s.Status.ReleaseSource).NotTo(BeNil())
 		Expect(s.Status.ReleaseSource.Ready).To(BeTrue())
 
-		src := &releasecatalogue.ReleaseSource{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "src", Namespace: ns}, src)).To(Succeed())
-		for i := range src.Status.Conditions {
-			src.Status.Conditions[i].Status = metav1.ConditionFalse
-		}
-		Expect(k8sClient.Status().Update(ctx, src)).To(Succeed())
+		setSourceReady("src", metav1.ConditionFalse)
 		s = reconcileOnce(r, "sl")
 		cond := meta.FindStatusCondition(s.Status.Conditions, rolloutv1alpha1.RolloutReleaseSourceReady)
 		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
@@ -670,7 +683,7 @@ var _ = Describe("Slices mode reader", func() {
 		ro := &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "sl", Namespace: ns,
 				Annotations: map[string]string{rolloutv1alpha1.RetryAnnotation: "true"}},
-			Spec: rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "missing"}},
+			Spec: rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "missing"}},
 		}
 		Expect(k8sClient.Create(ctx, ro)).To(Succeed())
 		failed := rolloutv1alpha1.BakeStatusFailed
@@ -691,7 +704,7 @@ var _ = Describe("Slices mode reader", func() {
 	It("a blocked Rollout recovers when its ReleaseSource appears and becomes Ready", func() {
 		Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "sl", Namespace: ns},
-			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "src"}},
+			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "src"}},
 		})).To(Succeed())
 		startManager(func(mgr ctrl.Manager) {
 			Expect((&RolloutReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
@@ -714,12 +727,7 @@ var _ = Describe("Slices mode reader", func() {
 
 		By("it becomes Ready and its slice arrives")
 		createSlice("src", 0, rels)
-		src := &releasecatalogue.ReleaseSource{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "src", Namespace: ns}, src)).To(Succeed())
-		for i := range src.Status.Conditions {
-			src.Status.Conditions[i].Status = metav1.ConditionTrue
-		}
-		Expect(k8sClient.Status().Update(ctx, src)).To(Succeed())
+		setSourceReady("src", metav1.ConditionTrue)
 		Eventually(reason, 10*time.Second, 100*time.Millisecond).Should(Equal("ReleaseSourceReady"))
 		Eventually(func() string {
 			ro := &rolloutv1alpha1.Rollout{}
@@ -757,7 +765,7 @@ var _ = Describe("Slices mode reader", func() {
 		func(reason string, setup func()) {
 			setup()
 			ro := &rolloutv1alpha1.Rollout{ObjectMeta: metav1.ObjectMeta{Name: "sl", Namespace: ns}}
-			ro.Spec.ReleaseSourceRef = &corev1.LocalObjectReference{Name: "src"}
+			ro.Spec.ReleaseSourceRef = &rolloutv1alpha1.ReleaseSourceReference{Name: "src"}
 			Expect(k8sClient.Create(ctx, ro)).To(Succeed())
 			succeeded := rolloutv1alpha1.BakeStatusSucceeded
 			ro.Status.History = []rolloutv1alpha1.DeploymentHistoryEntry{{
@@ -1057,7 +1065,7 @@ var _ = Describe("Slices mode reader", func() {
 		By("only the ReleaseSource status changes: Ready flips to False")
 		src := &unstructured.Unstructured{}
 		src.SetAPIVersion("kuberik.com/v1alpha1")
-		src.SetKind("ReleaseSource")
+		src.SetKind("OCIReleaseSource")
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "src"}, src)).To(Succeed())
 		conds, _, _ := unstructured.NestedSlice(src.Object, "status", "conditions")
 		conds[0].(map[string]interface{})["status"] = "False"

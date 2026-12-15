@@ -70,11 +70,16 @@ type RolloutReconciler struct {
 	Clock    Clock
 	Recorder record.EventRecorder
 
-	// CatalogueAvailable is set when the release-controller ReleaseSource and
-	// ReleaseSlice CRDs are installed (SetupWithManager detects it). Without them
-	// no Rollout gets releases.
+	// CatalogueAvailable is set when the release-controller ReleaseSlice CRD is
+	// installed (SetupWithManager detects it). Without it no Rollout gets
+	// releases. Each source kind has its own watch, started when its CRD is
+	// served; a Rollout naming a kind that is not installed reports
+	// ReleaseSourceNotFound.
 	CatalogueAvailable bool
-	// CatalogueDiscoveryInterval is how often, when the CRDs were not installed
+	// SourceReader reads release sources (unstructured). SetupWithManager sets
+	// it to the manager's cache; nil means Client.
+	SourceReader client.Reader
+	// CatalogueDiscoveryInterval is how often, when CRDs were not installed
 	// at startup, discovery is polled for them (default 30s).
 	CatalogueDiscoveryInterval time.Duration
 	// lateCatalogue is set when the CRDs appeared after startup.
@@ -90,6 +95,8 @@ type RolloutReconciler struct {
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutdependencies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutapprovals,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=healthchecks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kuberik.com,resources=ocireleasesources,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kuberik.com,resources=httpreleasesources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releasesources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releaseslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=ocirepositories,verbs=get;list;watch;update;patch
@@ -428,18 +435,27 @@ func (r *RolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Initialize the EventRecorder
 	r.Recorder = mgr.GetEventRecorderFor("rollout-controller") //nolint:staticcheck // SA1019
 
-	r.CatalogueAvailable = catalogueCRDsInstalled(mgr.GetRESTMapper())
-
+	// One watch per kind in watchedKinds, each started when its CRD is served.
+	// ReleaseSlice served means the catalogue can be read at all; a source kind
+	// that is not served only fails Rollouts that name it.
+	r.SourceReader = mgr.GetCache()
+	var pending []string
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rolloutv1alpha1.Rollout{})
-	// Rollouts to reconcile when the catalogue CRDs appear after startup.
+	for _, kind := range watchedKinds() {
+		if kindServed(mgr.GetRESTMapper(), kind) {
+			b = b.Watches(watchObject(kind), handler.EnqueueRequestsFromMapFunc(r.findRolloutsForReleaseSource))
+		} else {
+			pending = append(pending, kind)
+		}
+	}
+	r.CatalogueAvailable = kindServed(mgr.GetRESTMapper(), releasecatalogue.KindReleaseSlice)
+	// Rollouts to reconcile when a kind appears after startup.
 	var late chan event.GenericEvent
-	if r.CatalogueAvailable {
-		b = b.Watches(&releasecatalogue.ReleaseSlice{}, handler.EnqueueRequestsFromMapFunc(r.findRolloutsForReleaseSource)).
-			Watches(&releasecatalogue.ReleaseSource{}, handler.EnqueueRequestsFromMapFunc(r.findRolloutsForReleaseSource))
-	} else {
-		logf.Log.WithName("rollout").Info("release-controller CRDs (ReleaseSource, ReleaseSlice) are not installed; " +
-			"Rollouts get no releases and report ReleaseCatalogueUnavailable until they are served (checked periodically, no restart needed)")
+	if len(pending) > 0 {
+		logf.Log.WithName("rollout").Info("some release-controller CRDs are not installed; Rollouts that need them report "+
+			"ReleaseCatalogueUnavailable or ReleaseSourceNotFound until they are served (checked periodically, no restart needed)",
+			"missing", pending)
 		late = make(chan event.GenericEvent)
 		b = b.WatchesRawSource(source.Channel(late, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, o client.Object) []reconcile.Request {
@@ -460,21 +476,15 @@ func (r *RolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	if r.CatalogueAvailable {
-		return nil
-	}
-	watches := newWatchSet()
-	return registerWhenCatalogueServed(mgr, "rollout", r.CatalogueDiscoveryInterval, func(ctx context.Context) error {
-		for _, o := range []client.Object{&releasecatalogue.ReleaseSlice{}, &releasecatalogue.ReleaseSource{}} {
-			if err := watches.ensure(fmt.Sprintf("%T", o), func() error {
-				return c.Watch(source.Kind[client.Object](mgr.GetCache(), o,
-					handler.EnqueueRequestsFromMapFunc(r.findRolloutsForReleaseSource)))
-			}); err != nil {
-				return err
-			}
+	return registerWhenKindsServed(mgr, "rollout", r.CatalogueDiscoveryInterval, pending, func(ctx context.Context, kind string) error {
+		if err := c.Watch(source.Kind[client.Object](mgr.GetCache(), watchObject(kind),
+			handler.EnqueueRequestsFromMapFunc(r.findRolloutsForReleaseSource))); err != nil {
+			return err
 		}
-		r.lateCatalogue.Store(true)
-		// Rollouts that reported ReleaseCatalogueUnavailable have no event coming.
+		if kind == releasecatalogue.KindReleaseSlice {
+			r.lateCatalogue.Store(true)
+		}
+		// Rollouts that reported the missing kind have no event coming.
 		list := &rolloutv1alpha1.RolloutList{}
 		if err := mgr.GetClient().List(ctx, list); err != nil {
 			return err

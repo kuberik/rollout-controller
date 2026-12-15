@@ -80,7 +80,7 @@ var _ = Describe("HelmRelease write path", func() {
 		feed = newTestFeed(ns, "feed")
 		Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "shop", Namespace: ns},
-			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "feed"}},
+			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "feed"}},
 		})).To(Succeed())
 	})
 	AfterEach(func() {

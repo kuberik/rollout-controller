@@ -44,7 +44,7 @@ func approvalTestRollout(ctx context.Context, ns, name string, lbls map[string]s
 	ro := &rolloutv1alpha1.Rollout{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: lbls},
 		Spec: rolloutv1alpha1.RolloutSpec{
-			ReleaseSourceRef: &corev1.LocalObjectReference{Name: name},
+			ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: name},
 		},
 	}
 	ExpectWithOffset(1, k8sClient.Create(ctx, ro)).To(Succeed())
