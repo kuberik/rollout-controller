@@ -81,11 +81,6 @@ func sourceKindAndName(obj client.Object) (kind, name string) {
 	return "", ""
 }
 
-// sliceMatches reports whether a slice belongs to the source (kind, name).
-func sliceMatches(s *releasecatalogue.ReleaseSlice, kind, name string) bool {
-	return releasecatalogue.SliceSource(s) == name && releasecatalogue.SliceKind(s) == kind
-}
-
 // listSlices returns the slices owned by the source (kind, name). The name
 // label selects, the kind is filtered in memory: a missing kind label means
 // the deprecated ReleaseSource, which a label selector cannot express.

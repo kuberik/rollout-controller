@@ -194,8 +194,9 @@ var _ = Describe("Release source kinds", func() {
 		By("source and slice events map to Rollouts by kind and name")
 		r := &RolloutReconciler{Client: k8sClient}
 		names := func(obj client.Object) []string {
-			var out []string
-			for _, q := range r.findRolloutsForReleaseSource(ctx, obj) {
+			reqs := r.findRolloutsForReleaseSource(ctx, obj)
+			out := make([]string, 0, len(reqs))
+			for _, q := range reqs {
 				out = append(out, q.Name)
 			}
 			return out
@@ -298,7 +299,7 @@ var _ = Describe("Release source kinds", func() {
 			tags := func() []string {
 				rels, err := dr.consumerReleases(ctx, consumer)
 				Expect(err).NotTo(HaveOccurred())
-				out := []string{}
+				out := make([]string, 0, len(rels))
 				for _, v := range rels {
 					out = append(out, v.Tag)
 				}
@@ -333,9 +334,10 @@ var _ = Describe("Release source kinds", func() {
 				if kind != "" {
 					labels[releasecatalogue.SourceKindLabel] = kind
 				}
-				var out []string
-				for _, q := range dr.findDependenciesForReleaseSlice(ctx, &releasecatalogue.ReleaseSlice{
-					ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-x", Labels: labels}}) {
+				reqs := dr.findDependenciesForReleaseSlice(ctx, &releasecatalogue.ReleaseSlice{
+					ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-x", Labels: labels}})
+				out := make([]string, 0, len(reqs))
+				for _, q := range reqs {
 					out = append(out, q.Name)
 				}
 				return out
