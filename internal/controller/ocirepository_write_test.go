@@ -107,7 +107,7 @@ var _ = Describe("OCIRepository write path", func() {
 		feed = newTestFeed(ns, "feed-a")
 		Expect(k8sClient.Create(ctx, &rolloutv1alpha1.Rollout{
 			ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: ns},
-			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "feed-a"}},
+			Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "feed-a"}},
 		})).To(Succeed())
 	})
 	AfterEach(func() {

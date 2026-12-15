@@ -106,7 +106,7 @@ func newDepSite(ctx context.Context, clock *FakeClock, o siteOpts) *depSite {
 	feed.PublishInfo(infos...)
 
 	spec := rolloutv1alpha1.RolloutSpec{
-		ReleaseSourceRef: &corev1.LocalObjectReference{Name: "feed"},
+		ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "feed"},
 		BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 		HealthCheckSelector: &rolloutv1alpha1.HealthCheckSelectorConfig{
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test-app"}},
@@ -145,7 +145,7 @@ func (s *depSite) addConsumer(ctx context.Context, name string, running rolloutv
 	}
 	ro := &rolloutv1alpha1.Rollout{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.consNS},
-		Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "feed"}},
+		Spec:       rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "feed"}},
 	}
 	ExpectWithOffset(2, k8sClient.Create(ctx, ro)).To(Succeed())
 	e := histEntry(1, running, rolloutv1alpha1.BakeStatusSucceeded, s.clock)
@@ -618,7 +618,7 @@ var _ = Describe("Automatic rollback and the Rollouts that depend on it", func()
 		newCheckout := func(history []rolloutv1alpha1.DeploymentHistoryEntry) *depSite {
 			s := site(siteOpts{history: history})
 			ledger := &rolloutv1alpha1.Rollout{ObjectMeta: metav1.ObjectMeta{Name: "ledger-core", Namespace: s.consNS},
-				Spec: rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "feed"}}}
+				Spec: rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "feed"}}}
 			Expect(k8sClient.Create(ctx, ledger)).To(Succeed())
 			ledger.Status.History = []rolloutv1alpha1.DeploymentHistoryEntry{h(1, "l6", "6.0.0", succeeded)}
 			Expect(k8sClient.Status().Update(ctx, ledger)).To(Succeed())

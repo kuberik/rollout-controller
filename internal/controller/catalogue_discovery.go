@@ -17,26 +17,32 @@ import (
 // served now.
 const DefaultCatalogueDiscoveryInterval = 30 * time.Second
 
-// catalogueServed reports whether the API server serves the ReleaseSource and
-// ReleaseSlice kinds.
-func catalogueServed(dc discovery.ServerResourcesInterface) bool {
+// servedKinds returns the kuberik.com/v1alpha1 kinds the API server serves.
+func servedKinds(dc discovery.ServerResourcesInterface) map[string]bool {
+	found := map[string]bool{}
 	list, err := dc.ServerResourcesForGroupVersion(releasecatalogue.GroupVersion.String())
 	if err != nil || list == nil {
-		return false
+		return found
 	}
-	found := map[string]bool{}
 	for _, r := range list.APIResources {
 		found[r.Kind] = true
 	}
-	return found["ReleaseSource"] && found["ReleaseSlice"]
+	return found
 }
 
-// registerWhenCatalogueServed adds a runnable that polls discovery every
-// interval until the catalogue kinds are served, then calls register once (it is
-// retried on error). It is how a controller that started before release-controller
-// was installed picks the catalogue up without a restart; until then Rollouts
-// report ReleaseCatalogueUnavailable.
-func registerWhenCatalogueServed(mgr ctrl.Manager, name string, interval time.Duration, register func(ctx context.Context) error) error {
+// registerWhenKindsServed adds a runnable that polls discovery every interval
+// and calls register for each of the pending kinds as soon as its CRD is served
+// (a failed register is retried on the next poll; a kind registers once). It
+// returns when every pending kind is registered. It is how a controller that
+// started before a CRD was installed (release-controller, or one source kind
+// of it) picks the kind up without a restart: each source kind has its own
+// informer, started when its CRD appears. Until then a Rollout reports
+// ReleaseCatalogueUnavailable (no slices) or ReleaseSourceNotFound naming the
+// missing CRD.
+func registerWhenKindsServed(mgr ctrl.Manager, name string, interval time.Duration, pending []string, register func(ctx context.Context, kind string) error) error {
+	if len(pending) == 0 {
+		return nil
+	}
 	if interval <= 0 {
 		interval = DefaultCatalogueDiscoveryInterval
 	}
@@ -48,14 +54,25 @@ func registerWhenCatalogueServed(mgr ctrl.Manager, name string, interval time.Du
 	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		t := time.NewTicker(interval)
 		defer t.Stop()
+		watches := newWatchSet()
 		for {
-			if catalogueServed(dc) {
-				if err := register(ctx); err != nil {
-					log.Error(err, "release catalogue is served but its watches could not be registered; will retry")
-				} else {
-					log.Info("release-controller CRDs (ReleaseSource, ReleaseSlice) are now served; catalogue watches registered")
-					return nil
+			served := servedKinds(dc)
+			left := pending[:0:0]
+			for _, kind := range pending {
+				if !served[kind] {
+					left = append(left, kind)
+					continue
 				}
+				if err := watches.ensure(kind, func() error { return register(ctx, kind) }); err != nil {
+					log.Error(err, "kuberik.com kind is served but its watch could not be registered; will retry", "kind", kind)
+					left = append(left, kind)
+					continue
+				}
+				log.Info("kuberik.com kind is now served; watch registered", "kind", kind)
+			}
+			pending = left
+			if len(pending) == 0 {
+				return nil
 			}
 			select {
 			case <-ctx.Done():

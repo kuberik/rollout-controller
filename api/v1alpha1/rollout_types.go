@@ -117,20 +117,35 @@ func (hcsc *HealthCheckSelectorConfig) IsValid() bool {
 	return true
 }
 
+// ReleaseSourceReference names a release source in the Rollout's namespace.
+type ReleaseSourceReference struct {
+	// Kind of the source. Defaults to OCIReleaseSource, only so that Rollouts
+	// written before this field existed keep working; the default is removed
+	// together with the deprecated ReleaseSource kind.
+	// +kubebuilder:validation:Enum=OCIReleaseSource;HTTPReleaseSource
+	// +kubebuilder:default=OCIReleaseSource
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// Name of the source.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
+
 // RolloutSpec defines the desired state of Rollout.
 type RolloutSpec struct {
-	// ReleaseSourceRef names a ReleaseSource (kuberik.com, served by release-controller)
-	// in the same namespace that provides this Rollout's releases. When set (and the
+	// ReleaseSourceRef names a release source (OCIReleaseSource or
+	// HTTPReleaseSource, kuberik.com, served by release-controller) in the same
+	// namespace that provides this Rollout's releases. When set (and the
 	// release-controller CRDs are installed) the Rollout reads its releases from the
 	// source's ReleaseSlice catalogue. This is the only release path: a Rollout
 	// without it gets no releases and reports ReleasesUpdated=False and Ready=False
 	// with reason ReleaseSourceRequired.
 	// +optional
-	ReleaseSourceRef *corev1.LocalObjectReference `json:"releaseSourceRef,omitempty"`
+	ReleaseSourceRef *ReleaseSourceReference `json:"releaseSourceRef,omitempty"`
 
 	// Deprecated: ignored; removed in the next release. Releases come from
-	// releaseSourceRef; to migrate an existing Flux ImagePolicy, create a
-	// ReleaseSource with spec.oci.imagePolicyRef. A Rollout that sets it reports
+	// releaseSourceRef; to migrate an existing Flux ImagePolicy, create an
+	// OCIReleaseSource with spec.imagePolicyRef. A Rollout that sets it reports
 	// ReleasesImagePolicyIgnored=True.
 	// A value type, so Go clients always send "releasesImagePolicy: {}".
 	// +optional
@@ -146,7 +161,7 @@ type RolloutSpec struct {
 	// +optional
 	VersionHistoryLimit *int32 `json:"versionHistoryLimit,omitempty"`
 
-	// Deprecated: ignored; retention is ReleaseSource.spec.retention. Removed in the next release.
+	// Deprecated: ignored; retention is spec.retention of the release source. Removed in the next release.
 	// AvailableReleasesRetentionDays defines how many days of available releases to keep based on creation timestamp
 	// When history is full, releases older than this retention period may be removed.
 	// Defaults to 7 days if not specified.
@@ -155,7 +170,7 @@ type RolloutSpec struct {
 	// +optional
 	AvailableReleasesRetentionDays *int32 `json:"availableReleasesRetentionDays,omitempty"`
 
-	// Deprecated: ignored; retention is ReleaseSource.spec.retention. Removed in the next release.
+	// Deprecated: ignored; retention is spec.retention of the release source. Removed in the next release.
 	// AvailableReleasesMinCount defines the minimum number of available releases to always keep
 	// When history is full, at least this many releases will be retained regardless of other criteria.
 	// Defaults to 30 if not specified.
@@ -377,11 +392,16 @@ type RolloutGateStatusSummary struct {
 	BypassGates bool `json:"bypassGates,omitempty"`
 }
 
-// ReleaseSourceStatusRef is a Rollout's view of its ReleaseSource.
+// ReleaseSourceStatusRef is a Rollout's view of its release source.
 type ReleaseSourceStatusRef struct {
-	// Name of the ReleaseSource.
+	// Kind of the source the releases were read from: the kind actually
+	// resolved. It is ReleaseSource while a Rollout naming an OCIReleaseSource
+	// still reads the deprecated kind of the same name.
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// Name of the source.
 	Name string `json:"name"`
-	// Ready mirrors the ReleaseSource Ready condition.
+	// Ready mirrors the source's Ready condition.
 	Ready bool `json:"ready"`
 	// Count is the number of releases in the catalogue.
 	// +optional
