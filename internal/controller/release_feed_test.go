@@ -27,11 +27,11 @@ func newTestFeed(ns, name string) *testFeed {
 	f := &testFeed{ns: ns, name: name}
 	u := &unstructured.Unstructured{}
 	u.SetAPIVersion("kuberik.com/v1alpha1")
-	u.SetKind("ReleaseSource")
+	u.SetKind("OCIReleaseSource")
 	u.SetNamespace(ns)
 	u.SetName(name)
-	ExpectWithOffset(1, unstructured.SetNestedField(u.Object, "ghcr.io/org/app", "spec", "oci", "image")).To(Succeed())
-	ExpectWithOffset(1, unstructured.SetNestedField(u.Object, "asc", "spec", "oci", "policy", "alphabetical", "order")).To(Succeed())
+	ExpectWithOffset(1, unstructured.SetNestedField(u.Object, "ghcr.io/org/app", "spec", "image")).To(Succeed())
+	ExpectWithOffset(1, unstructured.SetNestedField(u.Object, "asc", "spec", "policy", "alphabetical", "order")).To(Succeed())
 	ExpectWithOffset(1, k8sClient.Create(context.Background(), u)).To(Succeed())
 	f.setStatus(u)
 	return f
@@ -39,7 +39,8 @@ func newTestFeed(ns, name string) *testFeed {
 
 func (f *testFeed) setStatus(u *unstructured.Unstructured) {
 	st := map[string]interface{}{
-		"count": int64(len(f.infos)),
+		"count":            int64(len(f.infos)),
+		"backfillComplete": true,
 		"conditions": []interface{}{map[string]interface{}{
 			"type": "Ready", "status": "True", "reason": "Test", "message": "test",
 			"lastTransitionTime": metav1.Now().UTC().Format(time.RFC3339),
@@ -99,7 +100,7 @@ func (f *testFeed) PublishInfo(infos ...rolloutv1alpha1.VersionInfo) {
 	if errors.IsNotFound(err) {
 		s = &releasecatalogue.ReleaseSlice{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: f.ns,
-				Labels: map[string]string{releasecatalogue.SourceLabel: f.name}},
+				Labels: map[string]string{releasecatalogue.SourceLabel: f.name, releasecatalogue.SourceKindLabel: "OCIReleaseSource"}},
 			Source: f.name, Releases: rels,
 		}
 		ExpectWithOffset(1, k8sClient.Create(ctx, s)).To(Succeed())
@@ -110,7 +111,7 @@ func (f *testFeed) PublishInfo(infos ...rolloutv1alpha1.VersionInfo) {
 	}
 	u := &unstructured.Unstructured{}
 	u.SetAPIVersion("kuberik.com/v1alpha1")
-	u.SetKind("ReleaseSource")
+	u.SetKind("OCIReleaseSource")
 	ExpectWithOffset(1, k8sClient.Get(ctx, types.NamespacedName{Namespace: f.ns, Name: f.name}, u)).To(Succeed())
 	f.setStatus(u)
 }

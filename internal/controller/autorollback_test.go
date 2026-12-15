@@ -63,7 +63,7 @@ func newArEnv(ctx context.Context, o arOpts) *arEnv {
 	e.feed.PublishInfo(v1, v2)
 
 	spec := rolloutv1alpha1.RolloutSpec{
-		ReleaseSourceRef: &corev1.LocalObjectReference{Name: "feed"},
+		ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "feed"},
 		BakeTime:         &metav1.Duration{Duration: 5 * time.Minute},
 		HealthCheckSelector: &rolloutv1alpha1.HealthCheckSelectorConfig{
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test-app"}},
@@ -419,7 +419,7 @@ var _ = Describe("Automatic rollback", func() {
 
 	It("defaults autoRollback.minSeverity to Critical in the API server", func() {
 		ro := &rolloutv1alpha1.Rollout{ObjectMeta: metav1.ObjectMeta{GenerateName: "def-", Namespace: "default"},
-			Spec: rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &corev1.LocalObjectReference{Name: "x"}, AutoRollback: &rolloutv1alpha1.AutoRollbackSpec{}}}
+			Spec: rolloutv1alpha1.RolloutSpec{ReleaseSourceRef: &rolloutv1alpha1.ReleaseSourceReference{Name: "x"}, AutoRollback: &rolloutv1alpha1.AutoRollbackSpec{}}}
 		Expect(k8sClient.Create(ctx, ro)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, ro) }()
 		Expect(ro.Spec.AutoRollback.MinSeverity).To(Equal(rolloutv1alpha1.RollbackSeverityCritical))

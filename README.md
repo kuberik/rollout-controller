@@ -445,31 +445,40 @@ If no timezone is specified, UTC is used by default.
 ## Overview
 
 The Rollout Controller manages application deployments by:
-- Reading available releases from a release-controller `ReleaseSource` catalogue
+- Reading available releases from a release-controller source (`OCIReleaseSource` or `HTTPReleaseSource`) catalogue
 - Evaluating deployment gates
 - Managing bake time for health checks
 - Patching annotated OCIRepositories and Kustomizations to the selected release
 
 ## Release Sources
 
-A Rollout reads its releases from a `ReleaseSource` (release-controller) and its `ReleaseSlice`
-catalogue. This is the only release path: `spec.releaseSourceRef` names the ReleaseSource in the
-Rollout's namespace. The release-controller CRDs must be installed.
+A Rollout reads its releases from a release source (release-controller) and its `ReleaseSlice`
+catalogue. This is the only release path: `spec.releaseSourceRef` names the source, by `kind` and
+`name`, in the Rollout's namespace. `kind` is `OCIReleaseSource` or `HTTPReleaseSource` and
+defaults to `OCIReleaseSource` (the default exists only so Rollouts written before the field keep
+working; set it explicitly). The release-controller CRDs must be installed; each kind is picked up
+when its CRD appears, and a Rollout naming a kind whose CRD is missing reports
+`ReleaseSourceNotFound` ("the HTTPReleaseSource CRD is not installed").
+
+The controller never imports a source's types. It reads the source as an unstructured object and
+uses only `status.conditions[Ready]`, `status.newest`, `status.count`, `status.backfillComplete`
+and `status.artifact`, and lists the source's slices by the `kuberik.com/release-source` label
+filtered by `kuberik.com/release-source-kind` (no kind label means the deprecated `ReleaseSource`).
+Two sources of different kinds may share a name.
 
 ### Setup
 
-1. **Create a ReleaseSource** (release-controller):
+1. **Create a release source** (release-controller):
 ```yaml
 apiVersion: kuberik.com/v1alpha1
-kind: ReleaseSource
+kind: OCIReleaseSource
 metadata:
   name: my-app-source
 spec:
-  oci:
-    image: ghcr.io/myorg/myapp
-    policy:
-      semver:
-        range: '>=1.0.0'
+  image: ghcr.io/myorg/myapp
+  policy:
+    semver:
+      range: '>=1.0.0'
 ```
 
 2. **Create a Rollout** (this controller):
@@ -480,6 +489,7 @@ metadata:
   name: my-app-rollout
 spec:
   releaseSourceRef:
+    kind: OCIReleaseSource
     name: my-app-source
 
   versionHistoryLimit: 10
@@ -491,29 +501,39 @@ spec:
       app: myapp
 ```
 
-The controller writes `status.releaseSource` and `status.candidates` (the release status), and
-nothing else about releases.
+The controller writes `status.releaseSource` (with `kind`, the kind actually resolved) and
+`status.candidates` (the release status), and nothing else about releases.
 
 ### Migrating from a Flux ImagePolicy
 
 `spec.releasesImagePolicy` and `status.availableReleases`, `status.releaseCandidates` and
 `status.gatedReleaseCandidates` are ignored and will be removed in the next release; the status
-lists are cleared on reconcile. To keep an existing Flux ImagePolicy, create a ReleaseSource that
+lists are cleared on reconcile. To keep an existing Flux ImagePolicy, create an OCIReleaseSource that
 references it in one object and point the Rollout at that:
 ```yaml
 apiVersion: kuberik.com/v1alpha1
-kind: ReleaseSource
+kind: OCIReleaseSource
 metadata:
   name: my-app-source
 spec:
-  oci:
-    imagePolicyRef:
-      name: my-app-policy
+  imagePolicyRef:
+    name: my-app-policy
 ```
 
-**Upgrading:** create a ReleaseSource per app and set `spec.releaseSourceRef` on its Rollouts. Keep
+**Upgrading:** create an OCIReleaseSource per app and set `spec.releaseSourceRef` on its Rollouts. Keep
 the ImagePolicy objects until the new path is verified: downgrading the controller restores the old
 release path only while they exist.
+
+### Migrating from ReleaseSource
+
+`ReleaseSource` is deprecated in favour of `OCIReleaseSource` (the `spec.oci` fields move up one
+level). Upgrade the chart first, then rename in Git; the catalogue is rebuilt by the new source.
+While the rename is in progress a Rollout naming `OCIReleaseSource` `api` reads the
+`OCIReleaseSource` once it is `Ready` and reports `status.backfillComplete`; until then, if a
+`Ready` `ReleaseSource` of the same name exists, it reads that one, reports
+`status.releaseSource.kind: ReleaseSource` and the message "using deprecated ReleaseSource api;
+rename it to OCIReleaseSource". The two catalogues are never mixed. The fallback exists for
+`OCIReleaseSource` only and is removed together with the `ReleaseSource` kind.
 
 ### Conditions
 
@@ -524,17 +544,17 @@ release path only while they exist.
 | catalogue is empty | `Ready=False` | `NoReleases` (derived from the deployment history again once releases return) |
 | the catalogue has releases but the controller selects none to deploy (no `spec.wantedVersion` or force-deploy, and no gate-passing candidate) | `Ready=False` | `NoReleaseCandidates` ("No release candidates found"); a safety net that gates and the first-deploy fallback normally pre-empt. Inspect `status.candidates` and the gates in `status.gates`, then open the blocking RolloutGate or pin a version with `spec.wantedVersion` |
 | release-controller CRDs not installed | `ReleasesUpdated=False` and `Ready=False` | `ReleaseCatalogueUnavailable` |
-| ReleaseSource missing / not Ready | `ReleaseSourceReady=False` | `ReleaseSourceNotFound` / `ReleaseSourceNotReady` |
+| source missing, its kind's CRD not installed, not Ready, or (`OCIReleaseSource`) still on its first listing | `ReleaseSourceReady=False` | `ReleaseSourceNotFound` / `ReleaseSourceNotReady` |
 
 Each Warning Event is emitted once per change, not on every reconcile.
 
 ### How it Works
 
-1. **Release Discovery**: The controller reads the ReleaseSlice catalogue of the Rollout's ReleaseSource.
+1. **Release Discovery**: The controller reads the ReleaseSlice catalogue of the Rollout's release source.
 
 2. **Version Selection**: The controller applies semver logic to select the next release to deploy, considering:
    - Current deployed version
-   - Releases in the ReleaseSource catalogue
+   - Releases in the release source's catalogue
    - Gates and constraints
 
    The candidates are the catalogue releases after the deployed one, newest first. When the
@@ -664,8 +684,8 @@ Without the gate, a Kustomization with `wait: true` stays stuck on a failing rev
 ### Benefits
 
 - **GitOps Integration**: Deploys through Flux sources (OCIRepository, GitRepository, Bucket) and Kustomizations for auditable releases
-- **Separation of Concerns**: Release discovery is handled by a ReleaseSource (release-controller, which scans the registry itself), deployment by the rollout controller
-- **Policy-Driven**: A ReleaseSource's `spec.oci.policy` (with optional `filterTags`) decides which tags are releases and their order
+- **Separation of Concerns**: Release discovery is handled by a release source (release-controller, which scans the registry itself), deployment by the rollout controller
+- **Policy-Driven**: An OCIReleaseSource's `spec.policy` (with optional `filterTags`) decides which tags are releases and their order
 - **Observability**: Reads Kustomization status (Ready and per-resource health) for deploy health
 
 ## Installation
@@ -673,8 +693,8 @@ Without the gate, a Kustomization with `wait: true` stays stuck on a failing rev
 ### Prerequisites
 
 - Kubernetes cluster
-- Flux 2.6 or later with the source and kustomize controllers (any Flux source works). The Flux image automation CRDs are optional: they are only needed if a ReleaseSource reads an existing ImagePolicy through `oci.imagePolicyRef`, which requires Flux 2.7 or later (`image.toolkit.fluxcd.io/v1`). release-controller reads only the spec of the ImagePolicy and its ImageRepository (never status), so image-reflector-controller itself does not have to run
-- release-controller installed, for ReleaseSource releases
+- Flux 2.6 or later with the source and kustomize controllers (any Flux source works). The Flux image automation CRDs are optional: they are only needed if an OCIReleaseSource reads an existing ImagePolicy through `imagePolicyRef`, which requires Flux 2.7 or later (`image.toolkit.fluxcd.io/v1`). release-controller reads only the spec of the ImagePolicy and its ImageRepository (never status), so image-reflector-controller itself does not have to run
+- release-controller installed, for OCIReleaseSource and HTTPReleaseSource releases
 - kubectl configured
 
 ### Install the Controller
@@ -704,8 +724,8 @@ kubectl apply -k config/default/
 
 See the `config/samples/` directory for complete examples including the following. `config/samples/kustomization.yaml` also includes the Flux ImagePolicy and ImageRepository samples, so applying the whole directory needs the Flux image automation CRDs installed:
 - `v1alpha1_imagerepository.yaml` - Flux ImageRepository example (optional, only for the ImagePolicy migration path)
-- `v1alpha1_releasesource.yaml` - ReleaseSource samples (`oci.image` + `policy`)
-- `v1alpha1_releasesource_from_imagepolicy.yaml` - ReleaseSource migrating a Flux ImagePolicy (`oci.imagePolicyRef`)
+- `v1alpha1_releasesource.yaml` - deprecated ReleaseSource samples (`oci.image` + `policy`; the fields are top-level on OCIReleaseSource)
+- `v1alpha1_releasesource_from_imagepolicy.yaml` - deprecated ReleaseSource migrating a Flux ImagePolicy (`oci.imagePolicyRef`; `imagePolicyRef` on OCIReleaseSource)
 - `v1alpha1_imagepolicy.yaml` - Flux ImagePolicy example, referenced by the migration sample
 - `v1alpha1_rollout.yaml` - Rollout controller example
 - `v1alpha1_rolloutschedule.yaml` - RolloutSchedule example
