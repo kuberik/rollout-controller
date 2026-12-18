@@ -44,11 +44,15 @@ type cdRel struct {
 	observed  bool
 }
 
+// cooldownSource is the ReleaseSource every cooldown test reads; it shares
+// its name with the Rollout.
+const cooldownSource = "kuberik"
+
 // setCatalogue replaces the slice of the (ready) source with rels, in
 // sequence order.
-func setCatalogue(ctx context.Context, ns, source string, rels ...cdRel) {
+func setCatalogue(ctx context.Context, ns string, rels ...cdRel) {
 	s := &releasecatalogue.ReleaseSlice{}
-	key := types.NamespacedName{Namespace: ns, Name: source + "-00000"}
+	key := types.NamespacedName{Namespace: ns, Name: cooldownSource + "-00000"}
 	ExpectWithOffset(1, k8sClient.Get(ctx, key, s)).To(Succeed())
 	s.Releases = nil
 	for i, r := range rels {
@@ -172,7 +176,7 @@ var _ = Describe("CooldownPolicy", func() {
 		r090 := rel("0.9.0", t0.Add(-30*day), true)
 		// preexisting: age counts from created, 19h before the first reconcile.
 		r0100 := rel("0.10.0", t0.Add(-19*time.Hour), true)
-		setCatalogue(ctx, ns, rollout, r090, r0100)
+		setCatalogue(ctx, ns, r090, r0100)
 		newPolicy(7 * day)
 		res := reconcilePolicy()
 
@@ -202,7 +206,7 @@ var _ = Describe("CooldownPolicy", func() {
 		clock.Add(2 * day)
 		t2 := clock.Now()
 		r0102 := rel("0.10.2", t2, false)
-		setCatalogue(ctx, ns, rollout, r090, r0100, r0101, r0102)
+		setCatalogue(ctx, ns, r090, r0100, r0101, r0102)
 		reconcilePolicy()
 		Expect(allowed()).To(BeEmpty())
 		Expect(gate().Spec.NextChangeAt.Time).To(BeTemporally("~", t1.Add(7*day), time.Second))
@@ -233,7 +237,7 @@ var _ = Describe("CooldownPolicy", func() {
 	It("does not hold a first deploy", func() {
 		old := clock.Now().Add(-30 * day)
 		young := clock.Now().Add(-1 * time.Hour)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.0", created: young, firstSeen: young, pre: true})
 		newRollout("")
@@ -247,7 +251,7 @@ var _ = Describe("CooldownPolicy", func() {
 
 	It("takes the newest release on a first deploy when nothing is old enough, or the gate is missing", func() {
 		young := clock.Now().Add(-1 * time.Hour)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: young, firstSeen: young, pre: true},
 			cdRel{tag: "0.10.0", created: young, firstSeen: young, pre: true})
 		newRollout("")
@@ -258,7 +262,7 @@ var _ = Describe("CooldownPolicy", func() {
 
 	It("holds a Rollout with history with GatePending until the gate exists", func() {
 		old := clock.Now().Add(-30 * day)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.0", created: old, firstSeen: old, pre: true})
 		newRollout("0.9.0")
@@ -282,7 +286,7 @@ var _ = Describe("CooldownPolicy", func() {
 
 	It("lets the gate write release GatePending, then deploys the old-enough release", func() {
 		old := clock.Now().Add(-30 * day)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.0", created: old, firstSeen: old, pre: true})
 		newRollout("0.9.0")
@@ -296,7 +300,7 @@ var _ = Describe("CooldownPolicy", func() {
 		newRollout("0.9.0")
 		young := clock.Now().Add(-1 * time.Hour)
 		old := clock.Now().Add(-30 * day)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.0", created: young, firstSeen: young})
 		newPolicy(7 * day)
@@ -331,7 +335,7 @@ var _ = Describe("CooldownPolicy", func() {
 		now := clock.Now()
 		old := now.Add(-30 * day)
 		forged := now.Add(-400 * day)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.3", created: forged, firstSeen: now})
 		newPolicy(7 * day)
@@ -340,7 +344,7 @@ var _ = Describe("CooldownPolicy", func() {
 		Expect(gate().Spec.NextChangeAt.Time).To(BeTemporally("~", now.Add(7*day), time.Second))
 
 		By("the same dates on a preexisting release count from created")
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.3", created: forged, firstSeen: now, pre: true})
 		reconcilePolicy()
@@ -352,7 +356,7 @@ var _ = Describe("CooldownPolicy", func() {
 		now := clock.Now()
 		old := now.Add(-30 * day)
 		four := now.Add(-4 * day)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.0", created: four, firstSeen: four, pre: true})
 		newPolicy(7 * day)
@@ -411,7 +415,7 @@ var _ = Describe("CooldownPolicy", func() {
 	It("keeps the last list when the catalogue becomes unavailable later", func() {
 		newRollout("0.9.0")
 		old := clock.Now().Add(-30 * day)
-		setCatalogue(ctx, ns, rollout,
+		setCatalogue(ctx, ns,
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.0", created: old, firstSeen: old, pre: true})
 		newPolicy(7 * day)
