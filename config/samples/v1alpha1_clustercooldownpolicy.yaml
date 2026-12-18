@@ -1,0 +1,12 @@
+apiVersion: kuberik.com/v1alpha1
+kind: ClusterCooldownPolicy
+metadata:
+  name: infra-week
+spec:
+  rolloutSelector:
+    matchLabels:
+      kuberik.com/group: infra
+  namespaceSelector:
+    matchLabels:
+      kuberik.com/team: platform
+  minAge: 168h

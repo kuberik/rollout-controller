@@ -87,6 +87,9 @@ spec:
                     release.
                   format: date-time
                   type: string
+                preexisting:
+                  description: Preexisting marks releases in the source's first listing.
+                  type: boolean
                 metadata:
                   additionalProperties:
                     type: string

@@ -42,6 +42,8 @@ rules:
   resources:
   - approvalpolicies
   - clusterapprovalpolicies
+  - clustercooldownpolicies
+  - cooldownpolicies
   - releaseslices
   - releasesources
   - rolloutapprovals
@@ -54,7 +56,9 @@ rules:
   resources:
   - approvalpolicies/finalizers
   - clusterapprovalpolicies/finalizers
+  - clustercooldownpolicies/finalizers
   - clusterrolloutschedules/finalizers
+  - cooldownpolicies/finalizers
   - healthchecks/finalizers
   - kustomizationhealths/finalizers
   - rolloutdependencies/finalizers
@@ -67,7 +71,9 @@ rules:
   resources:
   - approvalpolicies/status
   - clusterapprovalpolicies/status
+  - clustercooldownpolicies/status
   - clusterrolloutschedules/status
+  - cooldownpolicies/status
   - healthchecks/status
   - kustomizationhealths/status
   - rolloutdependencies/status

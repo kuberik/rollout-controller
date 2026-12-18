@@ -23,4 +23,6 @@ resources:
   - v1alpha1_approvalpolicy.yaml
   - v1alpha1_clusterapprovalpolicy.yaml
   - v1alpha1_rolloutapproval.yaml
+  - v1alpha1_cooldownpolicy.yaml
+  - v1alpha1_clustercooldownpolicy.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples
