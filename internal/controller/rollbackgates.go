@@ -80,6 +80,14 @@ func (r *RolloutReconciler) requestGateRefresh(ctx context.Context, gates []roll
 	return pending, nil
 }
 
+// withGateMessage appends the gate's own reason for holding, when it gave one.
+func withGateMessage(reason string, g *rolloutv1alpha1.RolloutGate) string {
+	if g.Spec.Message == "" {
+		return reason
+	}
+	return reason + " (" + g.Spec.Message + ")"
+}
+
 // gateGuard rejects a rollback target a Rollback gate does not allow: the gate is
 // not passing or the target is not in its allowedVersions. Every gate that rejects is named.
 func gateGuard(_ context.Context, in rollbackGuardInput) (bool, string) {
@@ -87,11 +95,11 @@ func gateGuard(_ context.Context, in rollbackGuardInput) (bool, string) {
 	for i := range in.gates {
 		g := &in.gates[i]
 		if g.Spec.Passing != nil && !*g.Spec.Passing {
-			reasons = append(reasons, fmt.Sprintf("rollback gate %s is not passing", g.Name))
+			reasons = append(reasons, withGateMessage(fmt.Sprintf("rollback gate %s is not passing", g.Name), g))
 			continue
 		}
 		if g.Spec.AllowedVersions != nil && !slices.Contains(*g.Spec.AllowedVersions, in.target.Version.Tag) {
-			reasons = append(reasons, fmt.Sprintf("rollback gate %s does not allow it", g.Name))
+			reasons = append(reasons, withGateMessage(fmt.Sprintf("rollback gate %s does not allow it", g.Name), g))
 			continue
 		}
 	}

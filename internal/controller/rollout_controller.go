@@ -630,6 +630,15 @@ func (r *RolloutReconciler) evaluateGates(ctx context.Context, namespace string,
 	return gatedReleaseCandidates, gatesPassing, nil
 }
 
+// blockingMessage is the gate's own reason for holding, or fallback when the
+// gate's writer gave none.
+func blockingMessage(gate rolloutv1alpha1.RolloutGate, fallback string) string {
+	if gate.Spec.Message != "" {
+		return gate.Spec.Message
+	}
+	return fallback
+}
+
 // buildGateSummaries evaluates gates belonging to rolloutName and returns the
 // status summaries, the release candidates filtered by allowedVersions, and
 // whether all gates are passing.
@@ -670,6 +679,10 @@ func buildGateSummaries(
 		if gate.Spec.Passing != nil && !*gate.Spec.Passing {
 			if !bypassed {
 				summary.Message = "Gate is not passing"
+				if len(releaseCandidates) > 0 {
+					summary.Message = blockingMessage(gate, summary.Message)
+					summary.NextChangeAt = gate.Spec.NextChangeAt
+				}
 				gatesPassing = false
 			}
 		} else if gate.Spec.AllowedVersions != nil {
@@ -692,7 +705,10 @@ func buildGateSummaries(
 						break
 					}
 				}
-				if !allowed {
+				if !allowed && len(releaseCandidates) > 0 {
+					summary.Message = blockingMessage(gate, "Gate does not allow any release candidate")
+					summary.NextChangeAt = gate.Spec.NextChangeAt
+				} else if !allowed {
 					summary.Message = "Gate does not allow any release candidate"
 				} else {
 					summary.Message = "Gate is passing"

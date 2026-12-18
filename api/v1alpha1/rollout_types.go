@@ -380,9 +380,14 @@ type RolloutGateStatusSummary struct {
 	// +optional
 	AllowedVersions []string `json:"allowedVersions"`
 
-	// Message is a message describing the status of the gate.
+	// Message describes the status of the gate. While the gate blocks it is the
+	// gate's spec.message when set.
 	// +optional
 	Message string `json:"message,omitempty"`
+
+	// NextChangeAt is the gate's spec.nextChangeAt while the gate blocks.
+	// +optional
+	NextChangeAt *metav1.Time `json:"nextChangeAt,omitempty"`
 
 	// BypassGates indicates whether this gate was bypassed for the current deployment.
 	// With the rollout.kuberik.com/bypass-gates-only annotation, only the listed

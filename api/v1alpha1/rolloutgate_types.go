@@ -35,6 +35,21 @@ type RolloutGateSpec struct {
 	// +optional
 	AllowedVersions *[]string `json:"allowedVersions,omitempty"`
 
+	// Message says why the gate holds, in a sentence for people, e.g. "v0.11.0 is
+	// 2 days old; allowed from 2026-12-18 14:00 UTC" or "Freeze for Black Friday".
+	// Whoever writes passing or allowedVersions writes it in the same update, so
+	// the reason never trails the decision. The Rollout shows it in
+	// status.gates[].message while the gate blocks.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// NextChangeAt is when the gate's writer expects to change its decision, e.g.
+	// when the next held version becomes old enough. It is for display only: the
+	// Rollout does not act on it, and the writer still updates the gate then.
+	// +optional
+	NextChangeAt *metav1.Time `json:"nextChangeAt,omitempty"`
+
 	// AppliesTo says which moves the gate decides: Deploy (moving forward to a
 	// new release, the only direction before this field existed) and/or Rollback
 	// (an automatic rollback to an earlier build). Unset means Deploy only, so
