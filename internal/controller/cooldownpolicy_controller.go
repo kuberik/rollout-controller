@@ -46,11 +46,13 @@ type CooldownPolicyReconciler struct {
 // +kubebuilder:rbac:groups=kuberik.com,resources=rolloutgates,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kuberik.com,resources=rollouts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releasesources,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kuberik.com,resources=ocireleasesources,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kuberik.com,resources=httpreleasesources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=releaseslices,verbs=get;list;watch
 
 // Reconcile keeps one RolloutGate per Rollout the policy selects. The gate's
 // allow list is every release newer than the deployed one that is at least
-// minAge old, and its message and nextChangeAt say which release still waits.
+// minAge old, and its gate.kuberik.com/description annotation says which release still waits.
 func (r *CooldownPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx)
 

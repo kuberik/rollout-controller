@@ -2,6 +2,8 @@ apiVersion: kuberik.com/v1alpha1
 kind: ClusterCooldownPolicy
 metadata:
   name: infra-week
+  annotations:
+    gate.kuberik.com/description: "Holds new infra releases for a week"
 spec:
   rolloutSelector:
     matchLabels:

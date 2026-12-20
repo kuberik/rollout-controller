@@ -149,8 +149,9 @@ func (c *catalogue) ageStart(tag string) time.Time {
 type cooldownDecision struct {
 	// allowed is every candidate that is old enough, sorted; never nil.
 	allowed []string
-	// message and nextChangeAt describe the held releases newer than the
-	// newest allowed one; empty and nil when there are none.
+	// message describes the newest held release and nextChangeAt is when the
+	// earliest held release opens (the requeue time, never written to the API);
+	// empty and nil when nothing is held.
 	message      string
 	nextChangeAt *time.Time
 }
@@ -260,23 +261,18 @@ func loadCatalogue(ctx context.Context, c client.Reader, served bool, ro *rollou
 	if !served || ro.Spec.ReleaseSourceRef == nil || ro.Spec.ReleaseSourceRef.Name == "" {
 		return nil, false, nil
 	}
-	name := ro.Spec.ReleaseSourceRef.Name
-	src := &releasecatalogue.ReleaseSource{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: ro.Namespace, Name: name}, src); err != nil {
-		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			return nil, false, nil
-		}
+	res, err := resolveSource(ctx, c, ro.Namespace, ro.Spec.ReleaseSourceRef)
+	if err != nil {
 		return nil, false, err
 	}
-	if !meta.IsStatusConditionTrue(src.Status.Conditions, "Ready") {
+	if res.reason != "" {
 		return nil, false, nil
 	}
-	list := &releasecatalogue.ReleaseSliceList{}
-	if err := c.List(ctx, list, client.InNamespace(ro.Namespace),
-		client.MatchingLabels{releasecatalogue.SourceLabel: name}); err != nil {
+	slices, err := listSlices(ctx, c, ro.Namespace, res.src.kind, ro.Spec.ReleaseSourceRef.Name)
+	if err != nil {
 		return nil, false, err
 	}
-	cat = mergeSlices(list.Items)
+	cat = mergeSlices(slices)
 	return cat, len(cat.releases) > 0, nil
 }
 
@@ -342,10 +338,9 @@ func syncCooldownGates(ctx context.Context, c client.Client, scheme *runtime.Sch
 		case gate != nil && gate.Spec.AllowedVersions != nil:
 			// Keep the last decision: listed releases stay allowed, new ones are
 			// not listed and so stay held.
-			dec = cooldownDecision{allowed: *gate.Spec.AllowedVersions, message: gate.Spec.Message}
-			if gate.Spec.NextChangeAt != nil {
-				n := gate.Spec.NextChangeAt.Time
-				dec.nextChangeAt = &n
+			dec = cooldownDecision{allowed: *gate.Spec.AllowedVersions}
+			if d := gate.Annotations[annotationGateDescription]; d != t.idleDescription() {
+				dec.message = d
 			}
 			res.unavailable = append(res.unavailable, label)
 		default:
@@ -379,6 +374,15 @@ func syncCooldownGates(ctx context.Context, c client.Client, scheme *runtime.Sch
 	return res, errors.Join(errs...)
 }
 
+// idleDescription is the gate's description while nothing is held: the
+// policy's own description annotation, else a static sentence.
+func (t *cooldownTarget) idleDescription() string {
+	if v, ok := t.obj.GetAnnotations()[annotationGateDescription]; ok && v != "" {
+		return v
+	}
+	return fmt.Sprintf("Holds new releases until they are %s old.", humanMinAge(t.minAge))
+}
+
 // syncGate creates or repairs the gate for one Rollout; it writes only when
 // something differs, so an unchanged reconcile leaves resourceVersion alone.
 func (t *cooldownTarget) syncGate(ctx context.Context, c client.Client, ro *rolloutv1alpha1.Rollout,
@@ -399,18 +403,17 @@ func (t *cooldownTarget) syncGate(ctx context.Context, c client.Client, ro *roll
 			g.Annotations = map[string]string{}
 		}
 		g.Annotations[annotationGatePrettyName] = pretty
+		if dec.message != "" {
+			g.Annotations[annotationGateDescription] = dec.message
+		} else {
+			g.Annotations[annotationGateDescription] = t.idleDescription()
+		}
 		setControllerOwnerRef(g, ownerRef)
 		passing := true
 		allowed := dec.allowed
 		g.Spec.RolloutRef = &corev1.LocalObjectReference{Name: ro.Name}
 		g.Spec.Passing = &passing
 		g.Spec.AllowedVersions = &allowed
-		g.Spec.Message = dec.message
-		g.Spec.NextChangeAt = nil
-		if dec.nextChangeAt != nil {
-			n := metav1.NewTime(*dec.nextChangeAt)
-			g.Spec.NextChangeAt = &n
-		}
 	}
 
 	if gate == nil {
@@ -537,16 +540,7 @@ func cooldownPolicyRequests(ctx context.Context, c client.Reader, namespace stri
 // sourceReaders maps a ReleaseSource or ReleaseSlice to the policies, only when
 // a Rollout in its namespace reads that source.
 func sourceReaders(ctx context.Context, c client.Reader, obj client.Object, policies func() []reconcile.Request) []reconcile.Request {
-	var name string
-	switch o := obj.(type) {
-	case *releasecatalogue.ReleaseSource:
-		name = o.Name
-	case *releasecatalogue.ReleaseSlice:
-		name = o.Labels[releasecatalogue.SourceLabel]
-		if name == "" {
-			name = o.Source
-		}
-	}
+	kind, name := sourceKindAndName(obj)
 	if name == "" {
 		return nil
 	}
@@ -555,7 +549,7 @@ func sourceReaders(ctx context.Context, c client.Reader, obj client.Object, poli
 		return nil
 	}
 	for i := range list.Items {
-		if sourceRefName(&list.Items[i]) == name {
+		if rolloutUsesSource(&list.Items[i], kind, name) {
 			return policies()
 		}
 	}
@@ -570,7 +564,7 @@ func setupCooldownController(mgr ctrl.Manager, name string, r reconcile.Reconcil
 	listPolicies func(context.Context) ([]client.Object, error),
 	extra func(*builder.Builder) *builder.Builder) error {
 
-	cat.CatalogueAvailable = catalogueCRDsInstalled(mgr.GetRESTMapper())
+	cat.CatalogueAvailable = kindServed(mgr.GetRESTMapper(), releasecatalogue.KindReleaseSlice)
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(forObj).
 		Owns(&rolloutv1alpha1.RolloutGate{}).
@@ -579,11 +573,16 @@ func setupCooldownController(mgr ctrl.Manager, name string, r reconcile.Reconcil
 	if extra != nil {
 		b = extra(b)
 	}
+	var pending []string
+	for _, kind := range watchedKinds() {
+		if kindServed(mgr.GetRESTMapper(), kind) {
+			b = b.Watches(watchObject(kind), handler.EnqueueRequestsFromMapFunc(policiesForSource))
+		} else {
+			pending = append(pending, kind)
+		}
+	}
 	var late chan event.GenericEvent
-	if cat.CatalogueAvailable {
-		b = b.Watches(&releasecatalogue.ReleaseSlice{}, handler.EnqueueRequestsFromMapFunc(policiesForSource)).
-			Watches(&releasecatalogue.ReleaseSource{}, handler.EnqueueRequestsFromMapFunc(policiesForSource))
-	} else {
+	if len(pending) > 0 {
 		late = make(chan event.GenericEvent)
 		b = b.WatchesRawSource(source.Channel(late, handler.EnqueueRequestsFromMapFunc(
 			func(_ context.Context, o client.Object) []reconcile.Request {
@@ -594,20 +593,15 @@ func setupCooldownController(mgr ctrl.Manager, name string, r reconcile.Reconcil
 	if err != nil {
 		return err
 	}
-	if cat.CatalogueAvailable {
-		return nil
-	}
-	watches := newWatchSet()
-	return registerWhenCatalogueServed(mgr, name, cat.CatalogueDiscoveryInterval, func(ctx context.Context) error {
-		for _, o := range []client.Object{&releasecatalogue.ReleaseSlice{}, &releasecatalogue.ReleaseSource{}} {
-			if err := watches.ensure(fmt.Sprintf("%T", o), func() error {
-				return c.Watch(source.Kind[client.Object](mgr.GetCache(), o, handler.EnqueueRequestsFromMapFunc(policiesForSource)))
-			}); err != nil {
-				return err
-			}
+	return registerWhenKindsServed(mgr, name, cat.CatalogueDiscoveryInterval, pending, func(ctx context.Context, kind string) error {
+		if err := c.Watch(source.Kind[client.Object](mgr.GetCache(), watchObject(kind),
+			handler.EnqueueRequestsFromMapFunc(policiesForSource))); err != nil {
+			return err
 		}
-		cat.lateCatalogue.Store(true)
-		// Policies that reported CatalogueUnavailable have no event coming.
+		if kind == releasecatalogue.KindReleaseSlice {
+			cat.lateCatalogue.Store(true)
+		}
+		// Policies that reported the missing kind have no event coming.
 		list, err := listPolicies(ctx)
 		if err != nil {
 			return err

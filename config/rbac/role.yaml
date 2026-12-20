@@ -42,10 +42,10 @@ rules:
   resources:
   - approvalpolicies
   - clusterapprovalpolicies
-  - httpreleasesources
-  - ocireleasesources
   - clustercooldownpolicies
   - cooldownpolicies
+  - httpreleasesources
+  - ocireleasesources
   - releaseslices
   - releasesources
   - rolloutapprovals

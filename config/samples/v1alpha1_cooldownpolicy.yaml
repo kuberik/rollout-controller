@@ -4,6 +4,7 @@ metadata:
   name: upstream-week
   annotations:
     gate.kuberik.com/pretty-name: "Upstream cooldown"
+    gate.kuberik.com/description: "Holds new upstream releases for a week"
 spec:
   rolloutSelector:
     matchLabels:

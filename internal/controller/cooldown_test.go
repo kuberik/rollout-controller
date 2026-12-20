@@ -44,7 +44,7 @@ type cdRel struct {
 	observed  bool
 }
 
-// cooldownSource is the ReleaseSource every cooldown test reads; it shares
+// cooldownSource is the OCIReleaseSource every cooldown test reads; it shares
 // its name with the Rollout.
 const cooldownSource = "kuberik"
 
@@ -62,6 +62,15 @@ func setCatalogue(ctx context.Context, ns string, rels ...cdRel) {
 		})
 	}
 	ExpectWithOffset(1, k8sClient.Update(ctx, s)).To(Succeed())
+}
+
+// deleteSource removes the Rollout's OCIReleaseSource, so its catalogue
+// cannot be read any more.
+func deleteSource(ctx context.Context, ns, name string) {
+	u := unstructuredKind(releasecatalogue.KindOCIReleaseSource)
+	u.SetNamespace(ns)
+	u.SetName(name)
+	ExpectWithOffset(1, k8sClient.Delete(ctx, u)).To(Succeed())
 }
 
 var _ = Describe("CooldownPolicy", func() {
@@ -122,6 +131,7 @@ var _ = Describe("CooldownPolicy", func() {
 		ExpectWithOffset(1, g).To(HaveLen(1))
 		return g[0]
 	}
+	gateDesc := func() string { return gate().Annotations["gate.kuberik.com/description"] }
 	allowed := func() []string {
 		g := gate()
 		ExpectWithOffset(1, g.Spec.AllowedVersions).NotTo(BeNil())
@@ -167,7 +177,24 @@ var _ = Describe("CooldownPolicy", func() {
 		Expect(gate().ResourceVersion).To(Equal(rv), "an unchanged reconcile writes nothing")
 	})
 
-	It("follows the §6.1 timeline: newest allowed wins, earliest opening is nextChangeAt", func() {
+	It("says what the gate does while nothing is held: the policy's description, else a static sentence", func() {
+		newRollout("0.9.0")
+		t0 := clock.Now()
+		setCatalogue(ctx, ns, cdRel{tag: "0.9.0", created: t0.Add(-30 * day), firstSeen: t0.Add(-30 * day), pre: true})
+		newPolicy(7 * day)
+		reconcilePolicy()
+		Expect(gateDesc()).To(Equal("Holds new releases until they are 7 days old."))
+
+		p := &rolloutv1alpha1.CooldownPolicy{}
+		Expect(k8sClient.Get(ctx, policyKey, p)).To(Succeed())
+		p.Annotations = map[string]string{"gate.kuberik.com/description": "Upstream releases wait a week"}
+		Expect(k8sClient.Update(ctx, p)).To(Succeed())
+		reconcilePolicy()
+		Expect(gateDesc()).To(Equal("Upstream releases wait a week"))
+		Expect(gate().Annotations).To(HaveKeyWithValue("gate.kuberik.com/pretty-name", "Cooldown"))
+	})
+
+	It("follows the §6.1 timeline: newest allowed wins, requeue at the earliest opening", func() {
 		newRollout("0.9.0")
 		t0 := clock.Now()
 		rel := func(tag string, created time.Time, pre bool) cdRel {
@@ -183,21 +210,18 @@ var _ = Describe("CooldownPolicy", func() {
 		Expect(allowed()).To(BeEmpty())
 		Expect(allowed()).NotTo(BeNil())
 		opens := r0100.created.Add(7 * day)
-		Expect(gate().Spec.NextChangeAt.Time).To(BeTemporally("==", opens))
-		Expect(gate().Spec.Message).To(Equal("0.10.0 is 19 hours old; cooldown needs 7 days (opens " + opens.UTC().Format("Jan 2 15:04 UTC") + ")"))
+		Expect(gateDesc()).To(Equal("0.10.0 is 19 hours old; cooldown needs 7 days (opens " + opens.UTC().Format("Jan 2 15:04 UTC") + ")"))
 		Expect(res.RequeueAfter).To(BeNumerically("~", opens.Sub(t0), 2*time.Second))
 
 		ro := reconcileRollout()
 		Expect(deployed(ro)).To(Equal("0.9.0"))
 		Expect(gatesCondition(ro).Reason).To(Equal("NoAllowedVersions"))
-		Expect(ro.Status.Gates[0].Message).To(ContainSubstring("0.10.0 is 19 hours old"))
 
 		By("0.10.0 opens")
 		clock.Add(6*day + 5*time.Hour)
 		reconcilePolicy()
 		Expect(allowed()).To(Equal([]string{"0.10.0"}))
-		Expect(gate().Spec.Message).To(BeEmpty())
-		Expect(gate().Spec.NextChangeAt).To(BeNil())
+		Expect(gateDesc()).To(Equal("Holds new releases until they are 7 days old."))
 		Expect(deployed(reconcileRollout())).To(Equal("0.10.0"))
 
 		By("0.10.1 and 0.10.2 arrive; both are held, the earliest opening is 0.10.1")
@@ -207,25 +231,24 @@ var _ = Describe("CooldownPolicy", func() {
 		t2 := clock.Now()
 		r0102 := rel("0.10.2", t2, false)
 		setCatalogue(ctx, ns, r090, r0100, r0101, r0102)
-		reconcilePolicy()
+		res = reconcilePolicy()
 		Expect(allowed()).To(BeEmpty())
-		Expect(gate().Spec.NextChangeAt.Time).To(BeTemporally("~", t1.Add(7*day), time.Second))
-		Expect(gate().Spec.Message).To(Equal("0.10.2 is less than a minute old; cooldown needs 7 days (opens " + t2.Add(7*day).UTC().Format("Jan 2 15:04 UTC") + ")"))
+		Expect(res.RequeueAfter).To(BeNumerically("~", t1.Add(7*day).Sub(clock.Now()), 2*time.Second))
+		Expect(gateDesc()).To(Equal("0.10.2 is less than a minute old; cooldown needs 7 days (opens " + t2.Add(7*day).UTC().Format("Jan 2 15:04 UTC") + ")"))
 
 		By("0.10.1 opens: it deploys although 0.10.2 is newer")
 		clock.Add(5 * day)
-		reconcilePolicy()
+		res = reconcilePolicy()
 		Expect(allowed()).To(Equal([]string{"0.10.1"}))
-		Expect(gate().Spec.NextChangeAt.Time).To(BeTemporally("~", t2.Add(7*day), time.Second))
-		Expect(gate().Spec.Message).To(ContainSubstring("0.10.2 is 5 days old"))
+		Expect(res.RequeueAfter).To(BeNumerically("~", t2.Add(7*day).Sub(clock.Now()), 2*time.Second))
+		Expect(gateDesc()).To(ContainSubstring("0.10.2 is 5 days old"))
 		Expect(deployed(reconcileRollout())).To(Equal("0.10.1"))
 
 		By("0.10.2 opens")
 		clock.Add(2 * day)
 		reconcilePolicy()
 		Expect(allowed()).To(Equal([]string{"0.10.2"}))
-		Expect(gate().Spec.Message).To(BeEmpty())
-		Expect(gate().Spec.NextChangeAt).To(BeNil())
+		Expect(gateDesc()).To(Equal("Holds new releases until they are 7 days old."))
 		Expect(deployed(reconcileRollout())).To(Equal("0.10.2"))
 
 		By("up to date: nothing is held, the list is empty and the Rollout stays passing")
@@ -339,9 +362,9 @@ var _ = Describe("CooldownPolicy", func() {
 			cdRel{tag: "0.9.0", created: old, firstSeen: old, pre: true},
 			cdRel{tag: "0.10.3", created: forged, firstSeen: now})
 		newPolicy(7 * day)
-		reconcilePolicy()
+		res := reconcilePolicy()
 		Expect(allowed()).To(BeEmpty())
-		Expect(gate().Spec.NextChangeAt.Time).To(BeTemporally("~", now.Add(7*day), time.Second))
+		Expect(res.RequeueAfter).To(BeNumerically("~", 7*day, 2*time.Second))
 
 		By("the same dates on a preexisting release count from created")
 		setCatalogue(ctx, ns,
@@ -400,7 +423,7 @@ var _ = Describe("CooldownPolicy", func() {
 	})
 
 	It("writes the gate at once without a catalogue, keeps the last list when it goes away", func() {
-		Expect(k8sClient.Delete(ctx, &releasecatalogue.ReleaseSource{ObjectMeta: metav1.ObjectMeta{Name: rollout, Namespace: ns}})).To(Succeed())
+		deleteSource(ctx, ns, rollout)
 		newRollout("0.9.0")
 		newPolicy(7 * day)
 		reconcilePolicy()
@@ -422,8 +445,7 @@ var _ = Describe("CooldownPolicy", func() {
 		reconcilePolicy()
 		Expect(allowed()).To(Equal([]string{"0.10.0"}))
 
-		src := &releasecatalogue.ReleaseSource{ObjectMeta: metav1.ObjectMeta{Name: rollout, Namespace: ns}}
-		Expect(k8sClient.Delete(ctx, src)).To(Succeed())
+		deleteSource(ctx, ns, rollout)
 		reconcilePolicy()
 		Expect(allowed()).To(Equal([]string{"0.10.0"}))
 		p := &rolloutv1alpha1.CooldownPolicy{}
