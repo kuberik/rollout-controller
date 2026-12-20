@@ -60,6 +60,9 @@ type catalogue struct {
 	// createdAt is the slice's created per tag, also for createdObserved
 	// releases whose VersionInfo.Created is nil.
 	createdAt map[string]metav1.Time
+	// preexisting is the slice's preexisting flag per tag: the release was in
+	// the source's first listing, so its age starts at created.
+	preexisting map[string]bool
 }
 
 // candidatesAfter returns the releases a Rollout could move to, newest first:
@@ -123,7 +126,7 @@ func mergeSlices(slicesIn []releasecatalogue.ReleaseSlice) *catalogue {
 	}
 	seen := map[string]bool{}
 	var entries []entry
-	c := &catalogue{firstSeen: map[string]metav1.Time{}, createdAt: map[string]metav1.Time{}}
+	c := &catalogue{firstSeen: map[string]metav1.Time{}, createdAt: map[string]metav1.Time{}, preexisting: map[string]bool{}}
 	for _, s := range sorted {
 		for _, rel := range s.Releases {
 			if seen[rel.Tag] {
@@ -154,6 +157,7 @@ func mergeSlices(slicesIn []releasecatalogue.ReleaseSlice) *catalogue {
 			entries = append(entries, entry{v: v, seq: rel.Sequence})
 			c.firstSeen[rel.Tag] = rel.FirstSeen
 			c.createdAt[rel.Tag] = rel.Created
+			c.preexisting[rel.Tag] = rel.Preexisting
 		}
 	}
 	sort.SliceStable(entries, func(i, j int) bool {

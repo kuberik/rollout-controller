@@ -88,6 +88,29 @@ Several rollouts can each write their own substitute in one Kustomization, while
 
 Approvals are RolloutApproval objects, and an ApprovalPolicy owns the gate. To move from the old ownerless manual-approval gates, follow [docs/migrate-approval-gates.md](docs/migrate-approval-gates.md).
 
+## Cooldown
+
+A `CooldownPolicy` (namespaced) or `ClusterCooldownPolicy` (cluster scope, plus `namespaceSelector`) holds a new release until it has existed for `minAge`, so problems other people find in it surface before you take it. It is the release's age in the world before you deploy it; bake time is how long it runs healthy in your environment after.
+
+```yaml
+apiVersion: kuberik.com/v1alpha1
+kind: CooldownPolicy
+metadata:
+  name: upstream-week
+  namespace: kuberik-system
+spec:
+  rolloutSelector:
+    matchLabels:
+      kuberik.com/group: kuberik
+  minAge: 168h
+```
+
+The policy writes one plain RolloutGate per selected Rollout, named `cooldown-<policy>-<rollout>-<hash>` (`cluster-cooldown-...` for the cluster kind). Its `allowedVersions` lists every release newer than the deployed one that is old enough, so the Rollout deploys the newest of them and a young release never blocks an older one that is ready. The controller writes the hold reason into the gate's `gate.kuberik.com/description` annotation: while releases are held it names the newest one and when it opens ("0.10.2 opens Dec 29 08:01 UTC (7-day cooldown)"); when nothing is held it is the policy's own `gate.kuberik.com/description` annotation if set, else "Holds new releases until they are 7 days old.". `gate.kuberik.com/pretty-name` on the policy sets the gate's name and defaults to "Cooldown". The policy re-reconciles when the earliest held release opens. A rollback is never held, and the first deploy of a Rollout with no history is never held.
+
+A release's age starts at its `created` if it was in the ReleaseSource's first listing (`preexisting` in the ReleaseSlice), else at the later of `created` and when the catalogue first saw it, so a publisher cannot backdate a new release. When several policies select a Rollout the strictest decides.
+
+To skip cooldown for one release, bypass only its gate: `rollout.kuberik.com/bypass-gates: <tag>` with `rollout.kuberik.com/bypass-gates-only: <gate name>`. While a policy selects a Rollout that has history but has not written its gate yet, automatic deploys wait with `GatesPassing=False`, reason `GatePending`. If the ReleaseSource cannot be read, the gate keeps its last list and the policy reports `Ready=False`, reason `CatalogueUnavailable`.
+
 ## HealthCheck observations (for provider authors)
 
 A provider that writes a `HealthCheck` may also publish typed facts in `status.observations`, most important first. Consumers such as the dashboard choose how to draw a failure from the first observation's `kind`, so they do not need to know the provider. The field is optional; `status.message` stays the human sentence. The controller does not act on observations, but when a rollout records a failed health check in its history it copies the check's observations as they were at that moment (`FailedHealthCheck.observations`), so the figure survives the check recovering.

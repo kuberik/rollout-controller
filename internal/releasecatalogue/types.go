@@ -137,10 +137,13 @@ type Release struct {
 	Version  *string `json:"version,omitempty"`
 	Revision *string `json:"revision,omitempty"`
 	// Sequence is the admission sequence; readers order by it, never by created.
-	Sequence           int64             `json:"sequence"`
-	Created            metav1.Time       `json:"created"`
-	CreatedObserved    bool              `json:"createdObserved,omitempty"`
-	FirstSeen          metav1.Time       `json:"firstSeen"`
+	Sequence        int64       `json:"sequence"`
+	Created         metav1.Time `json:"created"`
+	CreatedObserved bool        `json:"createdObserved,omitempty"`
+	FirstSeen       metav1.Time `json:"firstSeen"`
+	// Preexisting marks releases admitted by the source's initial build: their
+	// age starts at Created, not at FirstSeen.
+	Preexisting        bool              `json:"preexisting,omitempty"`
 	Requires           map[string]string `json:"requires,omitempty"`
 	MetadataUnresolved bool              `json:"metadataUnresolved,omitempty"`
 	URL                *string           `json:"url,omitempty"`
