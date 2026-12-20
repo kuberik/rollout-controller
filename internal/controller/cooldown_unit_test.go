@@ -30,4 +30,7 @@ func TestCooldownHumanDurations(t *testing.T) {
 	g.Expect(humanMinAge(168 * time.Hour)).To(Equal("7 days"))
 	g.Expect(humanMinAge(36 * time.Hour)).To(Equal("36 hours"))
 	g.Expect(humanMinAge(90 * time.Second)).To(Equal("1m30s"))
+	g.Expect(hyphenatedMinAge(168 * time.Hour)).To(Equal("7-day"))
+	g.Expect(hyphenatedMinAge(36 * time.Hour)).To(Equal("36-hour"))
+	g.Expect(hyphenatedMinAge(90 * time.Second)).To(Equal("1m30s"))
 }

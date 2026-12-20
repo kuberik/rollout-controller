@@ -199,8 +199,8 @@ func decideCooldown(cat *catalogue, status *rolloutv1alpha1.RolloutStatus, now t
 	}
 	d.nextChangeAt = &next
 	newest := pending[0]
-	d.message = fmt.Sprintf("%s is %s old; cooldown needs %s (opens %s)",
-		newest.tag, humanAge(now.Sub(newest.start)), humanMinAge(minAge), newest.opens.UTC().Format("Jan 2 15:04 UTC"))
+	d.message = fmt.Sprintf("%s opens %s (%s cooldown)",
+		newest.tag, newest.opens.UTC().Format("Jan 2 15:04 UTC"), hyphenatedMinAge(minAge))
 	return d
 }
 
@@ -236,6 +236,16 @@ func humanMinAge(d time.Duration) string {
 		return plural(int64(d/time.Minute), "minute")
 	}
 	return d.String()
+}
+
+// hyphenatedMinAge is humanMinAge as a compound modifier: "7-day", "36-hour";
+// a Go duration such as "1m30s" stays as it is.
+func hyphenatedMinAge(d time.Duration) string {
+	f := strings.Fields(humanMinAge(d))
+	if len(f) != 2 {
+		return strings.Join(f, " ")
+	}
+	return f[0] + "-" + strings.TrimSuffix(f[1], "s")
 }
 
 // --- reading the catalogue -----------------------------------------------

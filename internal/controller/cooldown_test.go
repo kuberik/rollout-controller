@@ -210,7 +210,7 @@ var _ = Describe("CooldownPolicy", func() {
 		Expect(allowed()).To(BeEmpty())
 		Expect(allowed()).NotTo(BeNil())
 		opens := r0100.created.Add(7 * day)
-		Expect(gateDesc()).To(Equal("0.10.0 is 19 hours old; cooldown needs 7 days (opens " + opens.UTC().Format("Jan 2 15:04 UTC") + ")"))
+		Expect(gateDesc()).To(Equal("0.10.0 opens " + opens.UTC().Format("Jan 2 15:04 UTC") + " (7-day cooldown)"))
 		Expect(res.RequeueAfter).To(BeNumerically("~", opens.Sub(t0), 2*time.Second))
 
 		ro := reconcileRollout()
@@ -234,14 +234,14 @@ var _ = Describe("CooldownPolicy", func() {
 		res = reconcilePolicy()
 		Expect(allowed()).To(BeEmpty())
 		Expect(res.RequeueAfter).To(BeNumerically("~", t1.Add(7*day).Sub(clock.Now()), 2*time.Second))
-		Expect(gateDesc()).To(Equal("0.10.2 is less than a minute old; cooldown needs 7 days (opens " + t2.Add(7*day).UTC().Format("Jan 2 15:04 UTC") + ")"))
+		Expect(gateDesc()).To(Equal("0.10.2 opens " + t2.Add(7*day).UTC().Format("Jan 2 15:04 UTC") + " (7-day cooldown)"))
 
 		By("0.10.1 opens: it deploys although 0.10.2 is newer")
 		clock.Add(5 * day)
 		res = reconcilePolicy()
 		Expect(allowed()).To(Equal([]string{"0.10.1"}))
 		Expect(res.RequeueAfter).To(BeNumerically("~", t2.Add(7*day).Sub(clock.Now()), 2*time.Second))
-		Expect(gateDesc()).To(ContainSubstring("0.10.2 is 5 days old"))
+		Expect(gateDesc()).To(HavePrefix("0.10.2 opens "))
 		Expect(deployed(reconcileRollout())).To(Equal("0.10.1"))
 
 		By("0.10.2 opens")
