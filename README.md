@@ -494,12 +494,25 @@ spec:
 
   versionHistoryLimit: 10
 
-  # Optional: bake time for health checks
+  # Deprecated: the default bake time of checks without their own spec.bake.
+  # Set bake: {time, timeout} on the health check instead.
   bakeTime: "10m"
   healthCheckSelector:
     matchLabels:
       app: myapp
 ```
+
+A HealthCheck can carry its own `spec.bake` (`time`, `minTime`, `timeout`). `timeout` is the deadline for the
+whole bake, counted from the attempt's start or, when that is later, from the moment the objects the check
+watches first went from none to some in the attempt (a Kruise step check has no pods before its step; a set
+that empties and fills again does not move the deadline): a check that is not baked by then fails with `TimedOut`. It is absolute, not extra time on top of `time`, so it must be greater
+than `time` (and `minTime`); the API rejects anything else. Patch scaling (`spec.patches.bakePercent`)
+shortens `time`, never `timeout`. For a check without `spec.bake`, a Rollout's `deployTimeout` is read as
+`timeout = bakeTime + deployTimeout`, so existing Rollouts keep their deadline. `spec.bakeTime` and
+`spec.deployTimeout` are deprecated: they keep working as the default for checks without their own `bake`, and
+the way to set a bake is `bake: {time, timeout}` on the health check. A Pending reading where the
+objects were read and one is not ready (a Deployment at 4/5, a pod flapping) restarts the bake clock; a
+Pending because the provider could not read its source does not.
 
 The controller writes `status.releaseSource` (with `kind`, the kind actually resolved) and
 `status.candidates` (the release status), and nothing else about releases.
