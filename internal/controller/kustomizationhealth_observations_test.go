@@ -323,12 +323,13 @@ var _ = Describe("KustomizationHealth observations", func() {
 		setReady(metav1.ConditionFalse, fluxmeta.ReconciliationFailedReason, "Service/app/web dry-run failed: field is immutable",
 			metav1.Condition{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason, Message: "retrying"})
 		hc := reconcileHC()
-		Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusPending))
+		// Ready=False ReconciliationFailed is the verdict even while Reconciling=True.
+		Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
 		Expect(hc.Status.Observations).To(HaveLen(2))
 		ks, dep := hc.Status.Observations[0], hc.Status.Observations[1]
 		Expect(ks.Name).To(Equal("Kustomization " + namespace + "/ks"))
 		Expect(ks.Message).To(Equal("Service/app/web dry-run failed: field is immutable"))
-		Expect(ks.Healthy).To(BeNil())
+		Expect(*ks.Healthy).To(BeFalse())
 		Expect(dep.Name).To(Equal("Deployment " + namespace + "/api"))
 		Expect(dep.Unit).To(Equal("updated"))
 	})

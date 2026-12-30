@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -129,7 +130,8 @@ func (e *arEnv) deployV2(ctx context.Context) {
 func (e *arEnv) failHC(ctx context.Context, failures ...rolloutv1alpha1.HealthCheckFailure) {
 	hc := &rolloutv1alpha1.HealthCheck{}
 	ExpectWithOffset(1, k8sClient.Get(ctx, e.hcKey, hc)).To(Succeed())
-	now := metav1.NewTime(e.clock.Now())
+	// The error comes after the deploy: an error at the cutoff is not after it.
+	now := metav1.NewTime(e.clock.Now().Add(time.Second))
 	hc.Status.Status = rolloutv1alpha1.HealthStatusUnhealthy
 	hc.Status.LastErrorTime = &now
 	hc.Status.LastChangeTime = &now
@@ -206,6 +208,47 @@ var _ = Describe("Automatic rollback", func() {
 		Expect(fhc.Failures).To(ConsistOf(rolloutv1alpha1.FailureVerdict{
 			Source: "RolloutTest app/smoke", Kind: rolloutv1alpha1.FailureKindTestFailed, Severity: crit, Reason: "Test", RollsBack: true, Why: whyAtOrAboveThreshold}))
 		Eventually(e.rec.Events).Should(Receive(ContainSubstring("AutoRollback")))
+	})
+
+	// The apply failed, AutoRollback started, the check kept
+	// failing after the rollback's cutoff until the artifact was repaired, then went
+	// Healthy. lastErrorTime stays as a witness; the rollback must still complete.
+	It("completes the rollback once the check that kept failing after its cutoff recovered", func() {
+		e = newArEnv(ctx, arOpts{})
+		e.deployV2(ctx)
+		e.failHC(ctx, fail("Kustomization app/ks", rolloutv1alpha1.FailureKindApplyFailed, ""))
+		e.reconcile(ctx)
+		expectRolledBack()
+
+		By("the check still fails after the rollback started")
+		e.clock.Add(time.Minute)
+		e.failHC(ctx)
+		e.clock.Add(time.Minute)
+		e.reconcile(ctx)
+		Expect(*e.get(ctx).Status.History[0].BakeStatus).NotTo(Equal(rolloutv1alpha1.BakeStatusSucceeded))
+
+		By("repaired: Healthy again, the error stays on the check")
+		e.clock.Add(time.Minute)
+		hc := &rolloutv1alpha1.HealthCheck{}
+		Expect(k8sClient.Get(ctx, e.hcKey, hc)).To(Succeed())
+		errAt := hc.Status.LastErrorTime.Time
+		now := metav1.NewTime(e.clock.Now())
+		bake.Observe(&hc.Status, rolloutv1alpha1.HealthStatusHealthy, nil, now.Time, time.Time{})
+		hc.Status.Status = rolloutv1alpha1.HealthStatusHealthy
+		hc.Status.LastChangeTime, hc.Status.LastEvaluatedTime = &now, &now
+		Expect(k8sClient.Status().Update(ctx, hc)).To(Succeed())
+
+		By("a bake time later the rollback Succeeds")
+		e.clock.Add(6 * time.Minute)
+		later := metav1.NewTime(e.clock.Now())
+		hc.Status.LastEvaluatedTime = &later
+		Expect(k8sClient.Status().Update(ctx, hc)).To(Succeed())
+		e.reconcile(ctx)
+		h := e.get(ctx).Status.History
+		Expect(h[0].DeployKind).To(Equal(rolloutv1alpha1.DeployKindAutoRollback))
+		Expect(*h[0].BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
+		Expect(k8sClient.Get(ctx, e.hcKey, hc)).To(Succeed())
+		Expect(hc.Status.LastErrorTime.Time).To(Equal(errAt), "the witness is untouched")
 	})
 
 	Context("when the rollback deploy is interrupted", func() {
@@ -566,7 +609,7 @@ var _ = Describe("Automatic rollback", func() {
 		Expect(k8sClient.Status().Update(ctx, hc)).To(Succeed())
 		e.deployV2(ctx)
 
-		e.clock.Add(2 * time.Minute)
+		e.clock.Add(7 * time.Minute) // past bakeTime (5m) + deployTimeout (1m): the deadline
 		e.reconcile(ctx)
 
 		expectRolledBack()
@@ -686,25 +729,6 @@ var _ = Describe("HealthCheck failures", func() {
 		Expect(got.Status.LastErrorTime).NotTo(BeNil(), "lastErrorTime survives recovery")
 		Expect(got.Status.Failures).To(HaveLen(1), "and so does the failure")
 		Expect(got.Status.Failures[0].FirstSeenTime.Equal(&first)).To(BeTrue())
-
-		reset := &HealthCheckReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Clock: &RealClock{}}
-		Expect(reset.ResetHealthCheckStatus(ctx, got)).To(Succeed())
-		Expect(k8sClient.Get(ctx, hcKey, got)).To(Succeed())
-		Expect(got.Status.LastErrorTime).To(BeNil())
-		Expect(got.Status.Failures).To(BeEmpty())
-		Expect(got.Status.FailuresDeferred).To(BeFalse())
-	})
-
-	It("clears failuresDeferred with the reset", func() {
-		hc := &rolloutv1alpha1.HealthCheck{ObjectMeta: metav1.ObjectMeta{Name: "hc-deferred", Namespace: ns}}
-		Expect(k8sClient.Create(ctx, hc)).To(Succeed())
-		hc.Status.FailuresDeferred = true
-		Expect(k8sClient.Status().Update(ctx, hc)).To(Succeed())
-		reset := &HealthCheckReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Clock: &RealClock{}}
-		Expect(reset.ResetHealthCheckStatus(ctx, hc)).To(Succeed())
-		got := &rolloutv1alpha1.HealthCheck{}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hc), got)).To(Succeed())
-		Expect(got.Status.FailuresDeferred).To(BeFalse())
 	})
 })
 

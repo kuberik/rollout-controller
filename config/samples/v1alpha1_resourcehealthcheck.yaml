@@ -1,0 +1,20 @@
+apiVersion: kuberik.com/v1alpha1
+kind: ResourceHealthCheck
+metadata:
+  labels:
+    app.kubernetes.io/name: rollout-controller
+    app.kubernetes.io/managed-by: kustomize
+    app: sample
+  name: resourcehealthcheck-sample
+spec:
+  target:
+    appliedBy:
+      kind: Kustomization
+      name: app
+      namespace: flux-system
+  bake:
+    time: 10m
+    minTime: 2m
+    # Deadline for the whole bake, from the attempt's start (or from when the check first has
+    # objects to look at, if that is later); it must be greater than time.
+    timeout: 20m

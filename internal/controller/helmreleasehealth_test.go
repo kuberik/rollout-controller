@@ -54,6 +54,11 @@ func hrObj(generation int64, annots map[string]string, specVersion, historyChart
 	return u
 }
 
+func withAttempted(u *unstructured.Unstructured, rev string) *unstructured.Unstructured {
+	_ = unstructured.SetNestedField(u.Object, rev, "status", "lastAttemptedRevision")
+	return u
+}
+
 var _ = Describe("helmrelease health class", func() {
 	t0 := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	chartMode := map[string]string{helmReleaseChartVersionAnnot: "shop"}
@@ -83,6 +88,12 @@ var _ = Describe("helmrelease health class", func() {
 		Entry("Stalled",
 			hrObj(3, nil, "", "", hrCond{"Ready", "False", "Progressing", 3, t0}, hrCond{"Stalled", "True", "InvalidChartReference", 3, t0.Add(time.Second)}),
 			rolloutv1alpha1.HealthStatusUnhealthy, ptrTime(t0.Add(time.Second))),
+		Entry("steady-state reconcile of the installed revision",
+			withAttempted(hrObj(3, nil, "", "1.0.0", hrCond{"Ready", "Unknown", "Progressing", 3, t0}, hrCond{"Reconciling", "True", "Progressing", 3, t0}), "1.0.0"),
+			rolloutv1alpha1.HealthStatusHealthy, nil),
+		Entry("new revision being installed stays Pending",
+			withAttempted(hrObj(3, nil, "", "1.0.0", hrCond{"Ready", "Unknown", "Progressing", 3, t0}, hrCond{"Reconciling", "True", "Progressing", 3, t0}), "2.0.0"),
+			rolloutv1alpha1.HealthStatusPending, nil),
 		Entry("Ready=True", hrObj(3, nil, "", "1.0.0", hrCond{"Ready", "True", "UpgradeSucceeded", 3, t0}), rolloutv1alpha1.HealthStatusHealthy, nil),
 		Entry("chart-version mode, installed chart differs from spec",
 			hrObj(3, chartMode, "2.0.0", "1.0.0", hrCond{"Ready", "True", "UpgradeSucceeded", 3, t0}), rolloutv1alpha1.HealthStatusPending, nil),
@@ -111,14 +122,32 @@ var _ = Describe("helmrelease health class", func() {
 			Expect(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})).To(Succeed())
 		})
 
-		It("is Unhealthy when the HelmRelease is missing", func() {
+		It("rewrites the generic reconciler's reset with its verdict and keeps status.observedRollouts", func() {
+			hc := &rolloutv1alpha1.HealthCheck{
+				ObjectMeta: metav1.ObjectMeta{Name: "hc-keep", Namespace: ns, Annotations: map[string]string{helmReleaseRefAnnotation: "gone"}},
+				Spec:       rolloutv1alpha1.HealthCheckSpec{Class: k8sptr.To(healthCheckClassHelmRelease)},
+			}
+			Expect(k8sClient.Create(ctx, hc)).To(Succeed())
+			msg := rolloutv1alpha1.ResetMessagePrefix + "ns/app attempt 1"
+			entries := []rolloutv1alpha1.ObservedRollout{{Namespace: "ns", Name: "app", DeploymentID: 3, Attempt: 1}}
+			hc.Status.Status, hc.Status.Message, hc.Status.ObservedRollouts = rolloutv1alpha1.HealthStatusPending, &msg, entries
+			Expect(k8sClient.Status().Update(ctx, hc)).To(Succeed())
+			_, err := hcReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "hc-keep"}})
+			Expect(err).NotTo(HaveOccurred())
+			got := check("hc-keep")
+			Expect(*got.Status.Message).NotTo(HavePrefix(rolloutv1alpha1.ResetMessagePrefix), "the provider answered")
+			Expect(got.Status.ObservedRollouts).To(Equal(entries))
+		})
+
+		It("is held Pending when the HelmRelease is missing: no input carries a failure time", func() {
 			Expect(k8sClient.Create(ctx, &rolloutv1alpha1.HealthCheck{
 				ObjectMeta: metav1.ObjectMeta{Name: "hc", Namespace: ns, Annotations: map[string]string{helmReleaseRefAnnotation: "gone"}},
 				Spec:       rolloutv1alpha1.HealthCheckSpec{Class: k8sptr.To(healthCheckClassHelmRelease)},
 			})).To(Succeed())
 			_, err := hcReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "hc"}})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(check("hc").Status.Status).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
+			Expect(check("hc").Status.Status).To(Equal(rolloutv1alpha1.HealthStatusPending))
+			Expect(check("hc").Status.LastErrorTime).To(BeNil())
 		})
 
 		Context("stale Ready guard", func() {
@@ -148,6 +177,7 @@ var _ = Describe("helmrelease health class", func() {
 			setKs := func(attempted string) {
 				ExpectWithOffset(1, k8sClient.Get(ctx, client.ObjectKeyFromObject(ks), ks)).To(Succeed())
 				ks.Status.LastAttemptedRevision = attempted
+				ks.Status.LastAppliedRevision = attempted
 				ks.Status.ObservedGeneration = ks.Generation
 				meta.SetStatusCondition(&ks.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "ReconciliationSucceeded",
 					Message: "ok", ObservedGeneration: ks.Generation})
@@ -226,6 +256,32 @@ var _ = Describe("helmrelease health class", func() {
 				Expect(ksStatus()).To(Equal(rolloutv1alpha1.HealthStatusPending))
 				setKs("2.0.0@sha256:bb")
 				Expect(ksStatus()).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
+			})
+
+			It("a failed apply of the new revision is Unhealthy at the condition's time, not held Pending", func() {
+				setOCI(1, "2.0.0@sha256:bb")
+				failedAt := metav1.NewTime(time.Now().Add(-90 * time.Second).UTC().Truncate(time.Second))
+				setKsFailing := func(status metav1.ConditionStatus, reason string) {
+					ExpectWithOffset(1, k8sClient.Get(ctx, client.ObjectKeyFromObject(ks), ks)).To(Succeed())
+					ks.Status.LastAttemptedRevision = "2.0.0@sha256:bb"
+					ks.Status.LastAppliedRevision = "1.0.0@sha256:aa" // stays on the old release while 2.0.0 fails
+					ks.Status.ObservedGeneration = ks.Generation
+					meta.SetStatusCondition(&ks.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason,
+						Message: "kustomize build failed", ObservedGeneration: ks.Generation, LastTransitionTime: failedAt})
+					ExpectWithOffset(1, k8sClient.Status().Update(ctx, ks)).To(Succeed())
+				}
+				By("still progressing on 2.0.0: Pending")
+				setKsFailing(metav1.ConditionUnknown, "Progressing")
+				Expect(ksStatus()).To(Equal(rolloutv1alpha1.HealthStatusPending))
+				By("attempted 2.0.0, applied 1.0.0, Ready=False BuildFailed: Unhealthy")
+				setKsFailing(metav1.ConditionFalse, "BuildFailed")
+				Expect(ksStatus()).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
+				Expect(check("hc-ks").Status.LastErrorTime.Time).To(BeTemporally("~", failedAt.Time, time.Second))
+				By("ReconciliationFailed and HealthCheckFailed too")
+				for _, reason := range []string{"ReconciliationFailed", "HealthCheckFailed"} {
+					setKsFailing(metav1.ConditionFalse, reason)
+					Expect(ksStatus()).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy), reason)
+				}
 			})
 		})
 	})

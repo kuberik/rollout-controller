@@ -1106,6 +1106,10 @@ var _ = manager.Options{}
 
 func stringsIndex(s, sub string) int { return strings.Index(s, sub) }
 
-func cacheOptionsFor(ns string) cache.Options {
-	return cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}}
+func cacheOptionsFor(nss ...string) cache.Options {
+	cfgs := map[string]cache.Config{}
+	for _, ns := range nss {
+		cfgs[ns] = cache.Config{}
+	}
+	return cache.Options{DefaultNamespaces: cfgs}
 }

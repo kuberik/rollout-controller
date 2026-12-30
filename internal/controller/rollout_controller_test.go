@@ -1802,7 +1802,7 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(rollout.Status.History[1].BakeEndTime).NotTo(BeNil())                                 // Previous deployment
 			})
 
-			It("should handle health check errors that occur exactly at deployment time", func() {
+			It("should fail on a health check error just after the bake started (an error at the cutoff itself is not after it)", func() {
 				By("Pushing and deploying an initial image")
 				imagePolicy.Publish(version0_1_0)
 				controllerReconciler := &RolloutReconciler{CatalogueAvailable: true, Client: k8sClient, Scheme: k8sClient.Scheme(), Clock: fakeClock}
@@ -1829,8 +1829,8 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(*rollout.Status.History[0].BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
 				Expect(rollout.Status.History[0].BakeStartTime).NotTo(BeNil())
 
-				By("Setting health check error exactly at bake start time")
-				bakeStartTime := rollout.Status.History[0].BakeStartTime.Time
+				By("Setting a health check error just after the bake start time")
+				bakeStartTime := rollout.Status.History[0].BakeStartTime.Time.Add(time.Second)
 				healthCheck.Status.Status = rolloutv1alpha1.HealthStatusUnhealthy
 				healthCheck.Status.LastErrorTime = &metav1.Time{Time: bakeStartTime}
 				Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
@@ -2008,7 +2008,7 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(rollout.Status.History[0].BakeStartTime).To(BeNil()) // Bake hasn't started yet
 
 				By("Advancing clock past deploy timeout")
-				fakeClock.Add(8 * time.Minute) // Past deploy timeout (7 min) - should trigger timeout
+				fakeClock.Add(13 * time.Minute) // Past bakeTime (5m) + deploy timeout (7m): the deadline
 
 				By("Reconciling to check bake status")
 				_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
@@ -2018,7 +2018,7 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(k8sClient.Get(ctx, typeNamespacedName, rollout)).To(Succeed())
 				Expect(*rollout.Status.History[0].BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusFailed))
 				Expect(rollout.Status.History[0].BakeEndTime).NotTo(BeNil())
-				Expect(*rollout.Status.History[0].BakeStatusMessage).To(ContainSubstring("Deploy timeout reached before bake could start"))
+				Expect(*rollout.Status.History[0].BakeStatusMessage).To(ContainSubstring("did not finish its 5m bake before the 12m timeout"))
 			})
 
 			It("should record failed health checks when health check errors occur during deploying phase", func() {
@@ -2230,7 +2230,7 @@ var _ = Describe("Rollout Controller", func() {
 				Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
 
 				By("Advancing clock past deploy timeout")
-				fakeClock.Add(8 * time.Minute) // Past deploy timeout (7 min) - should trigger timeout
+				fakeClock.Add(13 * time.Minute) // Past bakeTime (5m) + deploy timeout (7m): the deadline
 
 				By("Reconciling to check bake status")
 				_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
@@ -5065,6 +5065,13 @@ var _ = Describe("Rollout Controller", func() {
 		})
 
 		It("should set BakeEndTime when deploy times out", func() {
+			// A selected check that never becomes Healthy.
+			rollout.Spec.HealthCheckSelector = &rolloutv1alpha1.HealthCheckSelectorConfig{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "times-out"}},
+			}
+			Expect(k8sClient.Create(ctx, &rolloutv1alpha1.HealthCheck{
+				ObjectMeta: metav1.ObjectMeta{Name: "never-healthy", Namespace: namespace, Labels: map[string]string{"app": "times-out"}},
+			})).To(Succeed())
 			// Create rollout with initial deployment
 			Expect(k8sClient.Create(ctx, rollout)).To(Succeed())
 

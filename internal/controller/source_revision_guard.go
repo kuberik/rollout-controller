@@ -24,6 +24,8 @@ import (
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -92,27 +94,92 @@ func sourceRevisionPending(ctx context.Context, c client.Reader, source types.Na
 	return false, "", nil
 }
 
+// kustomizationNotReconciled says why a Kustomization has not yet processed its
+// current spec: its Ready condition was written for an older generation. A deploy
+// that only writes a postBuild.substitute variable changes no source revision, so the
+// revision guards compare nothing; the generation the write produced is what tells
+// the old release from the new. Flux stamps the Ready condition with the generation it
+// reconciled, for a success and for a failure alike (a failure then reads Unhealthy, it
+// is not held), and moves status.observedGeneration only on success. A condition with no
+// generation (not written by Flux) says nothing.
+func kustomizationNotReconciled(ks *kustomizev1.Kustomization) string {
+	for _, c := range ks.Status.Conditions {
+		if c.Type == "Ready" && c.ObservedGeneration != 0 && c.ObservedGeneration < ks.Generation {
+			return fmt.Sprintf("waiting for Flux to reconcile generation %d (Ready was written for %d)", ks.Generation, c.ObservedGeneration)
+		}
+	}
+	return ""
+}
+
 // holdForSource keeps a kustomization-class HealthCheck Pending while the Kustomization's
 // OCIRepository source, annotated for a rollout, has not been applied at the release the
 // rollout last deployed. done is true when the HealthCheck status was written.
 func (r *KustomizationHealthReconciler) holdForSource(ctx context.Context, healthCheck *rolloutv1alpha1.HealthCheck, ks *kustomizev1.Kustomization) (res ctrl.Result, done bool, err error) {
-	ref := ks.Spec.SourceRef
-	if ref.Kind != sourcev1.OCIRepositoryKind {
-		return ctrl.Result{}, false, nil
+	// A Ready condition for an older generation is a reading of the previous release,
+	// whatever the source revision says (a substitute-only deploy changes none).
+	if why := kustomizationNotReconciled(ks); why != "" {
+		res, err = r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, "Kustomization: "+why, nil)
+		return res, true, err
 	}
+	ref := ks.Spec.SourceRef
 	ns := ref.Namespace
 	if ns == "" {
 		ns = ks.Namespace
 	}
-	pending, why, gerr := sourceRevisionPending(ctx, r.Client, types.NamespacedName{Namespace: ns, Name: ref.Name}, ks.Status.LastAttemptedRevision)
-	if gerr != nil {
-		// Could not read the source: the check cannot run, which is not evidence of failure.
-		res, err = r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, fmt.Sprintf("Cannot read source revision: %v", gerr), nil)
+	if ref.Kind == sourcev1.OCIRepositoryKind {
+		pending, why, gerr := sourceRevisionPending(ctx, r.Client, types.NamespacedName{Namespace: ns, Name: ref.Name}, ks.Status.LastAttemptedRevision)
+		if gerr != nil {
+			// Could not read the source: the check cannot run, which is not evidence of failure.
+			res, err = r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, fmt.Sprintf("Cannot read source revision: %v", gerr), nil)
+			return res, true, err
+		}
+		if pending {
+			res, err = r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, "Kustomization: "+why, nil)
+			return res, true, err
+		}
+	}
+	// Any source kind: the Kustomization must have attempted the revision its source
+	// currently offers, or a Healthy reading says nothing about the new release.
+	// Once it has, Ready speaks for it: Ready=False for the new revision is
+	// Unhealthy (with the condition's transition time), progressing is Pending. The
+	// stricter "applied" test lives in the release guard only: lastAppliedRevision
+	// stays on the old release for as long as the new one fails.
+	if why := sourceRevisionNotAttempted(ctx, r.Client, ks, ref.Kind, types.NamespacedName{Namespace: ns, Name: ref.Name}); why != "" {
+		res, err = r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, "Kustomization: "+why, nil)
 		return res, true, err
 	}
-	if !pending {
-		return ctrl.Result{}, false, nil
+	return ctrl.Result{}, false, nil
+}
+
+// sourceRevisionNotApplied says what a Kustomization is waiting for when its source
+// offers a revision (status.artifact.revision) that the Kustomization has not
+// applied (status.lastAppliedRevision) or has not even attempted. A source that
+// cannot be read, or that offers no artifact, says nothing: "".
+func sourceRevisionNotApplied(ctx context.Context, c client.Reader, ks *kustomizev1.Kustomization, kind string, key types.NamespacedName) string {
+	return sourceRevisionBehind(ctx, c, ks, kind, key, true)
+}
+
+// sourceRevisionNotAttempted is sourceRevisionNotApplied without the applied test:
+// "" once the Kustomization has attempted the offered revision.
+func sourceRevisionNotAttempted(ctx context.Context, c client.Reader, ks *kustomizev1.Kustomization, kind string, key types.NamespacedName) string {
+	return sourceRevisionBehind(ctx, c, ks, kind, key, false)
+}
+
+func sourceRevisionBehind(ctx context.Context, c client.Reader, ks *kustomizev1.Kustomization, kind string, key types.NamespacedName, needApplied bool) string {
+	src := &unstructured.Unstructured{}
+	src.SetGroupVersionKind(schema.GroupVersionKind{Group: sourcev1.GroupVersion.Group, Version: sourcev1.GroupVersion.Version, Kind: kind})
+	if err := c.Get(ctx, key, src); err != nil {
+		return ""
 	}
-	res, err = r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, "Kustomization: "+why, nil)
-	return res, true, err
+	rev, _, _ := unstructured.NestedString(src.Object, "status", "artifact", "revision")
+	if rev == "" {
+		return ""
+	}
+	if ks.Status.LastAttemptedRevision != rev {
+		return fmt.Sprintf("waiting for %s to be attempted, last attempted %q", rev, ks.Status.LastAttemptedRevision)
+	}
+	if needApplied && ks.Status.LastAppliedRevision != rev {
+		return fmt.Sprintf("waiting for %s to be applied, last applied %q", rev, ks.Status.LastAppliedRevision)
+	}
+	return ""
 }

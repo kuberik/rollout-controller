@@ -59,6 +59,7 @@ rules:
   - clusterrolloutschedules/finalizers
   - healthchecks/finalizers
   - kustomizationhealths/finalizers
+  - resourcehealthchecks/finalizers
   - rolloutdependencies/finalizers
   - rollouts/finalizers
   - rolloutschedules/finalizers
@@ -72,6 +73,7 @@ rules:
   - clusterrolloutschedules/status
   - healthchecks/status
   - kustomizationhealths/status
+  - resourcehealthchecks/status
   - rolloutdependencies/status
   - rollouts/status
   - rolloutschedules/status
@@ -85,6 +87,7 @@ rules:
   - clusterrolloutschedules
   - healthchecks
   - kustomizationhealths
+  - resourcehealthchecks
   - rolloutdependencies
   - rolloutgates
   - rollouts

@@ -26,11 +26,35 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
 )
+
+// racingStatusClient runs before just ahead of each HealthCheck status update, so a
+// spec can make another writer win the race.
+type racingStatusClient struct {
+	client.Client
+	before func(*rolloutv1alpha1.HealthCheck)
+}
+
+func (c *racingStatusClient) Status() client.SubResourceWriter {
+	return &racingStatusWriter{SubResourceWriter: c.Client.Status(), c: c}
+}
+
+type racingStatusWriter struct {
+	client.SubResourceWriter
+	c *racingStatusClient
+}
+
+func (w *racingStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if hc, ok := obj.(*rolloutv1alpha1.HealthCheck); ok {
+		w.c.before(hc)
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
 
 var _ = Describe("KustomizationHealth with wait: true", func() {
 	ctx := context.Background()
@@ -143,5 +167,97 @@ var _ = Describe("KustomizationHealth with wait: true", func() {
 		hc := reconcileHealthCheck()
 		Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusPending))
 		Expect(*hc.Status.Message).To(ContainSubstring("no managed resources"))
+	})
+
+	// A periodic reconcile of an already applied revision is not a change.
+	Context("steady-state reconcile", func() {
+		steady := func() {
+			kustomization.Status.LastAttemptedRevision = "basic@sha256:aaa"
+			kustomization.Status.LastAppliedRevision = "basic@sha256:aaa"
+			setConditions(
+				metav1.Condition{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "Reconciliation in progress"},
+				metav1.Condition{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason, Message: "Reconciliation in progress"},
+			)
+		}
+
+		It("stays Healthy with wait: true while Reconciling=True on the applied revision", func() {
+			steady()
+			Expect(reconcileHealthCheck().Status.Status).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
+		})
+
+		It("stays Healthy with wait: false while Reconciling=True on the applied revision", func() {
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cm", Namespace: namespace}}
+			Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+			kustomization.Spec.Wait = false
+			Expect(k8sClient.Update(ctx, kustomization)).To(Succeed())
+			kustomization.Status.Inventory = &kustomizev1.ResourceInventory{Entries: []kustomizev1.ResourceRef{{ID: namespace + "_cm__ConfigMap", Version: "v1"}}}
+			steady()
+			Expect(reconcileHealthCheck().Status.Status).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
+		})
+
+		It("is Pending while a new revision is being applied", func() {
+			kustomization.Status.LastAttemptedRevision = "basic@sha256:bbb"
+			kustomization.Status.LastAppliedRevision = "basic@sha256:aaa"
+			setConditions(
+				metav1.Condition{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: fluxmeta.ProgressingReason, Message: "Reconciliation in progress"},
+				metav1.Condition{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingReason, Message: "Reconciliation in progress"},
+			)
+			Expect(reconcileHealthCheck().Status.Status).To(Equal(rolloutv1alpha1.HealthStatusPending))
+		})
+	})
+
+	// demo evidence shape, Ready=False BuildFailed together with Reconciling=True.
+	for _, wait := range []bool{true, false} {
+		It("reports a failed apply Unhealthy at the Ready transition time (wait: "+map[bool]string{true: "true", false: "false"}[wait]+")", func() {
+			kustomization.Spec.Wait = wait
+			Expect(k8sClient.Update(ctx, kustomization)).To(Succeed())
+			kustomization.Status.LastAttemptedRevision = "basic@sha256:bbb"
+			kustomization.Status.LastAppliedRevision = "basic@sha256:aaa"
+			setConditions(
+				metav1.Condition{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: fluxmeta.BuildFailedReason, Message: "MalformedYAMLError: yaml: line 12"},
+				metav1.Condition{Type: fluxmeta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ProgressingWithRetryReason, Message: "Building manifests for revision basic@sha256:bbb"},
+			)
+			hc := reconcileHealthCheck()
+			Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
+			Expect(*hc.Status.Message).To(ContainSubstring(fluxmeta.BuildFailedReason))
+			Expect(hc.Status.LastErrorTime.Time).To(BeTemporally("==", kustomization.Status.Conditions[0].LastTransitionTime.Time))
+		})
+	}
+
+	// A write that loses a race is not re-merged. Its verdict was computed from a
+	// source reading older than the write that won, so the reconcile starts over and evaluates again; the
+	// fresh object is the base, so what the other writer put there is kept.
+	It("a conflicting status write evaluates again on the fresh object, not re-merging the verdict it had, and loses no history", func() {
+		setConditions(metav1.Condition{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionFalse, Reason: fluxmeta.BuildFailedReason, Message: "boom"})
+		conflicts := 0
+		witness := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+		racing := &racingStatusClient{Client: k8sClient, before: func(hc *rolloutv1alpha1.HealthCheck) {
+			if conflicts > 0 {
+				return
+			}
+			conflicts++
+			// Another writer lands first, and the source changes after the evaluation that is about to be written.
+			other := &rolloutv1alpha1.HealthCheck{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(hc), other)).To(Succeed())
+			other.Status.LastErrorTime = &witness
+			Expect(k8sClient.Status().Update(ctx, other)).To(Succeed())
+			setConditions(metav1.Condition{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, Reason: fluxmeta.ReconciliationSucceededReason, Message: "Applied revision: v1"})
+		}}
+		r := &KustomizationHealthReconciler{Client: racing, Scheme: k8sClient.Scheme(), Clock: &RealClock{}}
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: healthCheckKey})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conflicts).To(Equal(1))
+		Expect(res.Requeue).To(BeTrue(), "start the reconcile over")
+		hc := &rolloutv1alpha1.HealthCheck{}
+		Expect(k8sClient.Get(ctx, healthCheckKey, hc)).To(Succeed())
+		Expect(hc.Status.Status).NotTo(Equal(rolloutv1alpha1.HealthStatusUnhealthy), "the verdict computed before the conflict is not written")
+		Expect(hc.Status.LastErrorTime).NotTo(BeNil(), "what the other writer put there is kept")
+		By("the next reconcile evaluates the source again")
+		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: healthCheckKey})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, healthCheckKey, hc)).To(Succeed())
+		Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
+		Expect(hc.Status.HealthySince).NotTo(BeNil())
+		Expect(hc.Status.LastErrorTime.Time).To(BeTemporally("==", witness.Time))
 	})
 })

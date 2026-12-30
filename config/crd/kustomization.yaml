@@ -11,6 +11,7 @@ resources:
   - bases/kuberik.com_approvalpolicies.yaml
   - bases/kuberik.com_clusterapprovalpolicies.yaml
   - bases/kuberik.com_rolloutapprovals.yaml
+  - bases/kuberik.com_resourcehealthchecks.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

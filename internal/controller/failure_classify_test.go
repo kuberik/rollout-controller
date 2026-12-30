@@ -6,11 +6,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fluxcd/cli-utils/pkg/kstatus/status"
+	"github.com/fluxcd/cli-utils/pkg/object"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -207,6 +211,9 @@ func TestVerdictBySeverityAndThreshold(t *testing.T) {
 		{"critical at warning", rolloutv1alpha1.HealthCheckFailure{}, crit, atWarn, true, whyAtOrAboveThreshold},
 		{"check error never, even critical at warning", rolloutv1alpha1.HealthCheckFailure{Kind: rolloutv1alpha1.FailureKindCheckError}, crit, atWarn, false, whyCheckErrorNever},
 		{"first seen before the deploy is not attributed", rolloutv1alpha1.HealthCheckFailure{FirstSeenTime: before}, crit, atCrit, false, whyPredatesDeploy},
+		{"seen in the same second as the deploy is not attributed (strictly after counts)", rolloutv1alpha1.HealthCheckFailure{FirstSeenTime: metav1.NewTime(deploy)}, crit, atCrit, false, whyPredatesDeploy},
+		{"last seen in the same second as the deploy is not attributed either", rolloutv1alpha1.HealthCheckFailure{FirstSeenTime: before, LastSeenTime: &metav1.Time{Time: deploy}}, crit, atCrit, false, whyPredatesDeploy},
+		{"last seen just after the deploy counts", rolloutv1alpha1.HealthCheckFailure{FirstSeenTime: before, LastSeenTime: &metav1.Time{Time: deploy.Add(time.Second)}}, crit, atCrit, true, whyAtOrAboveThreshold},
 		{"first seen after the deploy counts", rolloutv1alpha1.HealthCheckFailure{FirstSeenTime: after}, crit, atCrit, true, whyAtOrAboveThreshold},
 		{"no first seen time counts", rolloutv1alpha1.HealthCheckFailure{}, crit, atCrit, true, whyAtOrAboveThreshold},
 	} {
@@ -357,4 +364,120 @@ func TestKruiseRolloutSuppressedByAnyTestOfItsRollout(t *testing.T) {
 	elsewhere := rolloutTestPassing("elsewhere", "smoke", "canary")
 	got = classify(ksWith("HealthCheckFailed", kr, elsewhere), kr, elsewhere)
 	g.Expect(kindsOf(got)).To(Equal([]string{"Rollout app/canary|TestFailed|RolloutTestFailed"}))
+}
+
+// a Kruise Rollout the step gate stalled on a failed step check is explained by
+// that check: named, NotReady, with the gate's own sentence.
+func TestKruiseStalledOnStepCheckNamesTheCheck(t *testing.T) {
+	g := NewWithT(t)
+	kr := failedObj("rollouts.kruise.io/v1beta1", "Rollout", "app", "api", nil, map[string]interface{}{
+		"type": "Stalled", "status": "True", "reason": "BakeCheckFailed",
+		"message":            "Health check app/api-step-1 failed for canary rev-1 (attempt 2) (Unhealthy). Rollout is paused and requires manual intervention.",
+		"lastTransitionTime": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)})
+	got := classify(ksWith("HealthCheckFailed", kr), kr)
+	g.Expect(kindsOf(got)).To(Equal([]string{"HealthCheck app/api-step-1|NotReady|BakeCheckFailed"}))
+	g.Expect(got[0].Message).To(ContainSubstring("api-step-1 failed for canary rev-1"))
+	g.Expect(got[0].FirstSeenTime.Time).To(BeTemporally("~", time.Now().Add(-time.Minute), 2*time.Second), "the stall's own time, not when it was noticed")
+}
+
+// a RolloutFailed stall (the gate reacting to the kuberik Rollout's own failure)
+// is explained: no failure entry, no error time, never a failure of a later attempt.
+func TestRolloutFailedStallIsExplained(t *testing.T) {
+	g := NewWithT(t)
+	kr := failedObj("rollouts.kruise.io/v1beta1", "Rollout", "app", "api", nil, map[string]interface{}{
+		"type": "Stalled", "status": "True", "reason": "RolloutFailed", "message": "Rollout api failed its bake",
+		"lastTransitionTime": time.Now().UTC().Format(time.RFC3339)}) // stamped now, as a stale-read gate would
+	for _, f := range classify(ksWith("HealthCheckFailed", kr), kr) {
+		g.Expect(f.Reason).NotTo(Equal("RolloutFailed"))
+	}
+	// the inventory walk takes it for pending work, with no error time
+	v := &resourceVerdicts{}
+	res, err := status.Compute(kr)
+	g.Expect(err).NotTo(HaveOccurred())
+	v.add(kr, object.ObjMetadata{Namespace: "app", Name: "api", GroupKind: schema.GroupKind{Group: "rollouts.kruise.io", Kind: "Rollout"}}, res, metav1.Now())
+	g.Expect(v.unhealthy).To(BeEmpty())
+	g.Expect(v.latestErrorTime).To(BeNil())
+	g.Expect(v.pending).To(HaveLen(1))
+}
+
+// a Rollout's record of a failed check carries only this attempt's failures.
+func TestRecordVerdictsDropsFailuresBeforeTheCutoff(t *testing.T) {
+	g := NewWithT(t)
+	cutoff := time.Now().Add(-time.Minute)
+	hc := &rolloutv1alpha1.HealthCheck{Status: rolloutv1alpha1.HealthCheckStatus{Failures: []rolloutv1alpha1.HealthCheckFailure{
+		{Source: "Kustomization app/ks", Kind: rolloutv1alpha1.FailureKindApplyFailed, FirstSeenTime: metav1.NewTime(cutoff.Add(-time.Hour))},
+		{Source: "RolloutTest app/old", Kind: rolloutv1alpha1.FailureKindTestFailed, FirstSeenTime: metav1.NewTime(cutoff.Add(-time.Minute))},
+		{Source: "HealthCheck app/api-step-1", Kind: rolloutv1alpha1.FailureKindNotReady, Reason: "BakeCheckFailed", FirstSeenTime: metav1.NewTime(cutoff.Add(time.Second))},
+	}}}
+	rec := rolloutv1alpha1.FailedHealthCheck{}
+	recordVerdicts(&rec, hc, nil, rolloutv1alpha1.RollbackSeverityCritical, cutoff)
+	g.Expect(rec.Failures).To(HaveLen(1))
+	g.Expect(rec.Failures[0].Source).To(Equal("HealthCheck app/api-step-1"))
+
+	// all stale: the check still failed (its error time is after the cutoff), so one unclassified entry says so,
+	// never harsher than what it stands for
+	hc.Status.Failures = hc.Status.Failures[:2]
+	hc.Status.Failures[0].Severity, hc.Status.Failures[1].Severity = rolloutv1alpha1.FailureSeverityWarning, rolloutv1alpha1.FailureSeverityWarning
+	rec = rolloutv1alpha1.FailedHealthCheck{}
+	recordVerdicts(&rec, hc, nil, rolloutv1alpha1.RollbackSeverityCritical, cutoff)
+	g.Expect(rec.Failures).To(HaveLen(1))
+	g.Expect(rec.Failures[0].Kind).To(Equal(rolloutv1alpha1.FailureKindUnclassified))
+	g.Expect(rec.Failures[0].Severity).To(Equal(rolloutv1alpha1.FailureSeverityWarning))
+	g.Expect(rec.Failures[0].RollsBack).To(BeFalse())
+
+	// a failure first seen before the retry but still seen after it is the cause of the retry's failure
+	seen := metav1.NewTime(cutoff.Add(30 * time.Second))
+	hc.Status.Failures = []rolloutv1alpha1.HealthCheckFailure{{Source: "Pod app/api-x", Kind: rolloutv1alpha1.FailureKindNotReady, Reason: "ContainerCrashLooping",
+		Severity: rolloutv1alpha1.FailureSeverityWarning, FirstSeenTime: metav1.NewTime(cutoff.Add(-time.Hour)), LastSeenTime: &seen}}
+	rec = rolloutv1alpha1.FailedHealthCheck{}
+	recordVerdicts(&rec, hc, nil, rolloutv1alpha1.RollbackSeverityCritical, cutoff)
+	g.Expect(rec.Failures).To(HaveLen(1))
+	g.Expect(rec.Failures[0].Source).To(Equal("Pod app/api-x"))
+	g.Expect(rec.Failures[0].RollsBack).To(BeFalse(), "a Warning stays a Warning")
+}
+
+// the provider drops recorded failures of objects that no longer exist and keeps the newest 10.
+func TestPruneFailures(t *testing.T) {
+	g := NewWithT(t)
+	live := rolloutTestPassing("app", "smoke", "api")
+	ks := ksWith("", live)
+	c := fake.NewClientBuilder().WithObjects(live).Build()
+	at := time.Now().Add(-time.Hour)
+	rec := []rolloutv1alpha1.HealthCheckFailure{
+		{Source: "Kustomization app/ks", Kind: rolloutv1alpha1.FailureKindApplyFailed, FirstSeenTime: metav1.NewTime(at)},
+		{Source: "RolloutTest app/smoke", Kind: rolloutv1alpha1.FailureKindTestFailed, FirstSeenTime: metav1.NewTime(at.Add(time.Second))},
+		{Source: "RolloutTest app/gone", Kind: rolloutv1alpha1.FailureKindTestFailed, FirstSeenTime: metav1.NewTime(at.Add(2 * time.Second))},
+		{Source: "HealthCheck app/deleted-step", Kind: rolloutv1alpha1.FailureKindNotReady, FirstSeenTime: metav1.NewTime(at.Add(3 * time.Second))},
+	}
+	got := pruneFailures(context.Background(), c, ks, rec, true)
+	g.Expect(kindsOf(got)).To(Equal([]string{"Kustomization app/ks|ApplyFailed|", "RolloutTest app/smoke|TestFailed|"}))
+
+	// while the check is Unhealthy nothing is dropped for being gone
+	g.Expect(kindsOf(pruneFailures(context.Background(), c, ks, rec, false))).To(HaveLen(4))
+
+	var many []rolloutv1alpha1.HealthCheckFailure
+	for i := 0; i < 14; i++ {
+		many = append(many, rolloutv1alpha1.HealthCheckFailure{Source: "Kustomization app/ks", Kind: rolloutv1alpha1.FailureKind(fmt.Sprintf("K%d", i)),
+			FirstSeenTime: metav1.NewTime(at.Add(time.Duration(i) * time.Second))})
+	}
+	got = pruneFailures(context.Background(), c, ks, many, true)
+	g.Expect(got).To(HaveLen(10))
+	g.Expect(string(got[0].Kind)).To(Equal("K4"), "the oldest go")
+}
+
+// a failed step check is recorded with the step check's own severity.
+func TestStepCheckFailureTakesTheStepChecksSeverity(t *testing.T) {
+	g := NewWithT(t)
+	kr := failedObj("rollouts.kruise.io/v1beta1", "Rollout", "app", "api", map[string]string{rolloutv1alpha1.SeverityAnnotation: "Critical"}, map[string]interface{}{
+		"type": "Stalled", "status": "True", "reason": "BakeCheckFailed",
+		"message":            "Health check app/api-step-1 failed for canary rev-1 (attempt 2) (Unhealthy). Rollout is paused.",
+		"lastTransitionTime": time.Now().UTC().Format(time.RFC3339)})
+	step := &rolloutv1alpha1.HealthCheck{ObjectMeta: metav1.ObjectMeta{Name: "api-step-1", Namespace: "app",
+		Annotations: map[string]string{rolloutv1alpha1.SeverityAnnotation: "Warning"}}}
+	sc := runtime.NewScheme()
+	g.Expect(rolloutv1alpha1.AddToScheme(sc)).To(Succeed())
+	c := fake.NewClientBuilder().WithScheme(sc).WithObjects(step, kr).Build()
+	got, _ := classifyKustomizationFailures(context.Background(), c, ksWith("HealthCheckFailed", kr), metav1.Now())
+	g.Expect(got).To(HaveLen(1))
+	g.Expect(got[0].Severity).To(Equal(rolloutv1alpha1.FailureSeverityWarning))
 }

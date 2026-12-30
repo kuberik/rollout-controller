@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +28,9 @@ import (
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	"github.com/kuberik/rollout-controller/pkg/healthcheck/observation"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -90,6 +93,13 @@ func (r *KustomizationHealthReconciler) Reconcile(ctx context.Context, req ctrl.
 		return r.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, fmt.Sprintf("Kustomization not found: %v", err), nil)
 	}
 
+	// What this check observes: the revision the Kustomization has applied and the
+	// generation Flux reconciled. A new one restarts the bake clock when the check turns
+	// Healthy again (bake.Observe). The objects of the inventory are not part of it: a
+	// Deployment's generation moves with every scale, which is no new release.
+	// The early writes (a source hold) carry no identity: the walk below has not looked at
+	// the workloads yet, and a partial identity would read as a leave and a join.
+
 	// Flux reports Ready on the previous release until the new source revision is applied.
 	if res, done, err := r.holdForSource(ctx, healthCheck, kustomization); done {
 		return res, err
@@ -108,8 +118,16 @@ func (r *KustomizationHealthReconciler) Reconcile(ctx context.Context, req ctrl.
 	if kustomization.Spec.Wait {
 		healthStatus, message, errorTime = checkKustomizationReadyHealth(kustomization)
 		observations = readyObservations(kustomization, healthStatus, now)
+		ctx = withObserved(ctx, kustomizationObserved(kustomization, nil))
 	} else {
-		healthStatus, message, errorTime, observations = r.checkKustomizationHealth(ctx, kustomization, now)
+		col := &idCollector{}
+		healthStatus, message, errorTime, observations = r.checkKustomizationHealth(withCollector(ctx, col), kustomization, now)
+		if !col.incomplete {
+			o := kustomizationObserved(kustomization, col.members)
+			o.ReadySince, o.ReadyBy, o.Untimed = col.ready.latest, col.ready.by, col.ready.untimed
+			o.NotReady = col.notReady
+			ctx = withObserved(ctx, o)
+		}
 	}
 	// An Unhealthy result always says what failed, even when there is no Ready condition to quote.
 	if healthStatus == rolloutv1alpha1.HealthStatusUnhealthy && len(observations) == 0 {
@@ -124,8 +142,12 @@ func (r *KustomizationHealthReconciler) Reconcile(ctx context.Context, req ctrl.
 	if healthStatus == rolloutv1alpha1.HealthStatusUnhealthy {
 		failures, deferred = classifyKustomizationFailures(ctx, r.Client, kustomization, now)
 	}
+	// The record of what failed stays a witness, but not of objects that are gone or of
+	// failures older than the newest few: prune it with this write.
+	orig := healthCheck.Status.DeepCopy()
+	healthCheck.Status.Failures = pruneFailures(ctx, r.Client, kustomization, healthCheck.Status.Failures, healthStatus != rolloutv1alpha1.HealthStatusUnhealthy)
 	// Update the health check status
-	return r.writeHealthCheckStatusWithFailures(ctx, healthCheck, healthStatus, message, errorTime, observations, failures, deferred)
+	return r.writeHealthCheckStatusFrom(ctx, healthCheck, orig, healthStatus, message, errorTime, observations, failures, deferred)
 }
 
 // KustomizationReference represents a reference to a kustomization
@@ -183,7 +205,8 @@ func (r *KustomizationHealthReconciler) checkKustomizationHealth(ctx context.Con
 	}
 
 	// If kustomization itself is unhealthy, return that status
-	if kustomizationHealth == rolloutv1alpha1.HealthStatusUnhealthy {
+	ksUnhealthy := kustomizationHealth == rolloutv1alpha1.HealthStatusUnhealthy
+	if ksUnhealthy && (kustomization.Status.Inventory == nil || len(kustomization.Status.Inventory.Entries) == 0) {
 		return kustomizationHealth, fmt.Sprintf("Kustomization unhealthy: %s", kustomizationMessage), kustomizationErrorTime,
 			readyObservations(kustomization, kustomizationHealth, now)
 	}
@@ -199,11 +222,8 @@ func (r *KustomizationHealthReconciler) checkKustomizationHealth(ctx context.Con
 			readyObservations(kustomization, rolloutv1alpha1.HealthStatusPending, now)
 	}
 
-	var unhealthyResources []string
-	var pendingResources []string
 	var errorResources []string
-	var latestErrorTime *metav1.Time
-	var observations []observation.Observation
+	var v resourceVerdicts
 
 	// Check each managed resource
 	for _, entry := range kustomization.Status.Inventory.Entries {
@@ -211,6 +231,9 @@ func (r *KustomizationHealthReconciler) checkKustomizationHealth(ctx context.Con
 		objMetadata, err := object.ParseObjMetadata(entry.ID)
 		if err != nil {
 			errorResources = append(errorResources, fmt.Sprintf("%s (parse error: %v)", entry.ID, err))
+			if c := collectorFrom(ctx); c != nil {
+				c.incomplete = true
+			}
 			continue
 		}
 
@@ -226,10 +249,24 @@ func (r *KustomizationHealthReconciler) checkKustomizationHealth(ctx context.Con
 		if err != nil {
 			if client.IgnoreNotFound(err) == nil {
 				// Resource deleted by kustomize (race between inventory snapshot and fetch) — skip
+				if c := collectorFrom(ctx); c != nil {
+					c.incomplete = true
+				}
 				continue
 			}
 			errorResources = append(errorResources, fmt.Sprintf("%s/%s (get error: %v)", objMetadata.Namespace, objMetadata.Name, err))
+			if c := collectorFrom(ctx); c != nil {
+				c.incomplete = true
+			}
 			continue
+		}
+		if c := collectorFrom(ctx); c != nil {
+			if id, ok := workloadIdentity(obj); ok {
+				c.members = append(c.members, id)
+				c.ready.add(obj, true) // a workload without a time (StatefulSet) falls back to the observation rule
+			} else {
+				c.ready.add(obj, false) // anything else with a Ready or Available condition counts; the rest says nothing
+			}
 		}
 
 		// Compute status using kstatus
@@ -238,29 +275,15 @@ func (r *KustomizationHealthReconciler) checkKustomizationHealth(ctx context.Con
 			errorResources = append(errorResources, fmt.Sprintf("%s/%s (status error: %v)", objMetadata.Namespace, objMetadata.Name, err))
 			continue
 		}
+		v.add(obj, objMetadata, result, now)
+	}
+	unhealthyResources, pendingResources, latestErrorTime, observations := v.unhealthy, v.pending, v.latestErrorTime, v.observations
 
-		switch result.Status {
-		case status.CurrentStatus:
-			// Resource is healthy
-		case status.InProgressStatus:
-			pendingResources = append(pendingResources, fmt.Sprintf("%s/%s (%s)", objMetadata.Namespace, objMetadata.Name, result.Message))
-			observations = append(observations, resourceObservation(obj, objMetadata, result.Message, false, now))
-		case status.FailedStatus:
-			unhealthyResources = append(unhealthyResources, fmt.Sprintf("%s/%s (%s)", objMetadata.Namespace, objMetadata.Name, result.Message))
-			observations = append(observations, resourceObservation(obj, objMetadata, result.Message, true, now))
-			if t := getFailureConditionTime(obj); t != nil && (latestErrorTime == nil || t.Time.After(latestErrorTime.Time)) {
-				latestErrorTime = t
-			}
-		case status.TerminatingStatus:
-			pendingResources = append(pendingResources, fmt.Sprintf("%s/%s (terminating)", objMetadata.Namespace, objMetadata.Name))
-			observations = append(observations, resourceObservation(obj, objMetadata, "terminating", false, now))
-		default:
-			unhealthyResources = append(unhealthyResources, fmt.Sprintf("%s/%s (%s: %s)", objMetadata.Namespace, objMetadata.Name, result.Status, result.Message))
-			observations = append(observations, resourceObservation(obj, objMetadata, result.Message, true, now))
-			if t := getFailureConditionTime(obj); t != nil && (latestErrorTime == nil || t.Time.After(latestErrorTime.Time)) {
-				latestErrorTime = t
-			}
-		}
+	// The Kustomization's own verdict stands (the apply failed); the rows of the
+	// resources that are still rolling are shown next to it.
+	if ksUnhealthy {
+		return kustomizationHealth, fmt.Sprintf("Kustomization unhealthy: %s", kustomizationMessage), kustomizationErrorTime,
+			withKustomizationRow(kustomization, rolloutv1alpha1.HealthStatusUnhealthy, observations, now)
 	}
 
 	// Determine overall health status based on both kustomization and managed resources
@@ -276,6 +299,9 @@ func (r *KustomizationHealthReconciler) checkKustomizationHealth(ctx context.Con
 	}
 
 	if len(pendingResources) > 0 {
+		if c := collectorFrom(ctx); c != nil {
+			c.notReady = true
+		}
 		return rolloutv1alpha1.HealthStatusPending, fmt.Sprintf("Pending resources: %s", strings.Join(pendingResources, "; ")), nil,
 			withKustomizationRow(kustomization, rolloutv1alpha1.HealthStatusPending, observations, now)
 	}
@@ -317,7 +343,7 @@ func resourceObservation(obj *unstructured.Unstructured, id object.ObjMetadata, 
 // workloadReplicas reads replica counts from the built-in workload kinds. A progressing
 // workload reports updated replicas; a failed one reports ready replicas.
 func workloadReplicas(obj *unstructured.Unstructured, gk schema.GroupKind, failed bool) (value, total int64, unit string, ok bool) {
-	if gk.Group != "apps" {
+	if gk.Group != groupApps {
 		return 0, 0, "", false
 	}
 	num := func(fields ...string) int64 {
@@ -326,7 +352,7 @@ func workloadReplicas(obj *unstructured.Unstructured, gk schema.GroupKind, faile
 	}
 	var ready, updated int64
 	switch gk.Kind {
-	case "Deployment", "StatefulSet", "ReplicaSet":
+	case kindDeployment, "StatefulSet", "ReplicaSet":
 		total = 1
 		if n, found, _ := unstructured.NestedInt64(obj.Object, "spec", "replicas"); found {
 			total = n
@@ -378,6 +404,59 @@ func readyObservations(kustomization *kustomizev1.Kustomization, health rolloutv
 	return []observation.Observation{o}
 }
 
+// kustomizationReadyFalsePending are Ready=False reasons that mean "still working on
+// it" (or waiting on inputs); any other Ready=False reason is a failure of the
+// revision being applied (BuildFailed, ReconciliationFailed, HealthCheckFailed, ...).
+func kustomizationReadyFalsePending(reason string) bool {
+	switch reason {
+	case fluxmeta.HealthCheckCanceledReason, fluxmeta.DependencyNotReadyReason, fluxmeta.ArtifactFailedReason,
+		fluxmeta.ProgressingReason, fluxmeta.ProgressingWithRetryReason:
+		return true
+	}
+	return false
+}
+
+// kustomizationFailedApply reports a Ready=False with a failure reason for the current
+// generation, whatever Reconciling says: kustomize-controller keeps Reconciling=True
+// (ProgressingWithRetry) while it retries a revision that fails to build or apply, so
+// Ready=False is the verdict and the condition's transition time is the error time.
+func kustomizationFailedApply(ks *kustomizev1.Kustomization) (string, *metav1.Time, bool) {
+	ready := meta.FindStatusCondition(ks.Status.Conditions, fluxmeta.ReadyCondition)
+	if ready == nil || ready.Status != metav1.ConditionFalse || kustomizationReadyFalsePending(ready.Reason) {
+		return "", nil, false
+	}
+	if ready.ObservedGeneration != 0 && ready.ObservedGeneration < ks.Generation {
+		return "", nil, false
+	}
+	t := ready.LastTransitionTime
+	return fmt.Sprintf("Kustomization unhealthy (%s): %s", ready.Reason, ready.Message), &t, true
+}
+
+// kustomizationSteadyReconcile reports a reconcile of a revision that is already applied:
+// Reconciling=True while lastAppliedRevision equals the attempted (target) revision, Ready
+// not False, not stalled, and no newer generation under way. That is a periodic
+// reconcile, not a change, so it does not make the check Pending.
+func kustomizationSteadyReconcile(ks *kustomizev1.Kustomization) bool {
+	rec := meta.FindStatusCondition(ks.Status.Conditions, fluxmeta.ReconcilingCondition)
+	if rec == nil || rec.Status != metav1.ConditionTrue {
+		return false
+	}
+	if ks.Status.LastAppliedRevision == "" || ks.Status.LastAppliedRevision != ks.Status.LastAttemptedRevision {
+		return false
+	}
+	if ready := meta.FindStatusCondition(ks.Status.Conditions, fluxmeta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse {
+		return false
+	}
+	if st := meta.FindStatusCondition(ks.Status.Conditions, fluxmeta.StalledCondition); st != nil && st.Status == metav1.ConditionTrue {
+		return false
+	}
+	// A new generation (spec change) is being applied.
+	if rec.ObservedGeneration > ks.Status.ObservedGeneration || ks.Generation > rec.ObservedGeneration && rec.ObservedGeneration != 0 {
+		return false
+	}
+	return true
+}
+
 // checkKustomizationReadyHealth derives health from the Kustomization's Ready condition alone.
 // It is only meaningful when kustomize-controller waits for the managed resources (wait: true).
 // kstatus cannot be used here: after a failed health check kustomize-controller keeps
@@ -391,6 +470,9 @@ func checkKustomizationReadyHealth(kustomization *kustomizev1.Kustomization) (ro
 		return rolloutv1alpha1.HealthStatusPending, fmt.Sprintf("Kustomization pending: generation %d not yet observed", kustomization.Generation), nil
 	}
 
+	if kustomizationSteadyReconcile(kustomization) && ready.Status != metav1.ConditionTrue {
+		return rolloutv1alpha1.HealthStatusHealthy, "Kustomization is re-reconciling the applied revision", nil
+	}
 	switch ready.Status {
 	case metav1.ConditionTrue:
 		return rolloutv1alpha1.HealthStatusHealthy, fmt.Sprintf("Kustomization is ready: %s", ready.Message), nil
@@ -411,6 +493,12 @@ func checkKustomizationReadyHealth(kustomization *kustomizev1.Kustomization) (ro
 // checkKustomizationResourceHealth checks the health of the kustomization resource itself using kstatus.
 // Returns status, message, the failure condition timestamp (nil when not unhealthy), and any error.
 func (r *KustomizationHealthReconciler) checkKustomizationResourceHealth(kustomization *kustomizev1.Kustomization) (rolloutv1alpha1.HealthStatus, string, *metav1.Time, error) {
+	if msg, t, failed := kustomizationFailedApply(kustomization); failed {
+		return rolloutv1alpha1.HealthStatusUnhealthy, msg, t, nil
+	}
+	if kustomizationSteadyReconcile(kustomization) {
+		return rolloutv1alpha1.HealthStatusHealthy, "Kustomization is re-reconciling the applied revision", nil, nil
+	}
 	// Convert the kustomization to unstructured for kstatus
 	obj := &unstructured.Unstructured{}
 	err := r.Scheme.Convert(kustomization, obj, nil)
@@ -446,13 +534,49 @@ func (r *KustomizationHealthReconciler) checkKustomizationResourceHealth(kustomi
 	}
 }
 
+// podContainerFailureTime is the newest time a container of the pod terminated
+// (state or lastState), or nil.
+func podContainerFailureTime(pod *unstructured.Unstructured) *metav1.Time {
+	var newest *metav1.Time
+	for _, field := range []string{fieldContainerStatuses, fieldInitContainerStatuses} {
+		cs, _, _ := unstructured.NestedSlice(pod.Object, "status", field)
+		for _, c := range cs {
+			m, ok := c.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			for _, st := range []string{"state", "lastState"} {
+				ts, _, _ := unstructured.NestedString(m, st, "terminated", "finishedAt")
+				if ts == "" {
+					continue
+				}
+				t, err := time.Parse(time.RFC3339, ts)
+				if err != nil {
+					continue
+				}
+				if mt := metav1.NewTime(t); newest == nil || t.After(newest.Time) {
+					newest = &mt
+				}
+			}
+		}
+	}
+	return newest
+}
+
 // getFailureConditionTime returns a witness timestamp for the resource's failure
 // state. Prefers Stalled=True (kstatus-standard authoritative failure signal); when
 // absent, falls back to the newest lastTransitionTime across any condition so the
 // caller still gets a stable witness instead of nil. Returns nil only when the
-// object has no conditions with parseable timestamps; the caller falls back to now()
-// in that case.
+// object has no conditions with parseable timestamps; the writer then holds the
+// check Pending instead of stamping the clock.
 func getFailureConditionTime(obj *unstructured.Unstructured) *metav1.Time {
+	if obj.GetKind() == kindPod && obj.GetAPIVersion() == "v1" {
+		// The failure of a pod is when its container last terminated: that is in the
+		// pod's own status, whatever the conditions say.
+		if t := podContainerFailureTime(obj); t != nil {
+			return t
+		}
+	}
 	conditions, found, err := unstructured.NestedSlice(obj.Object, "status", "conditions")
 	if err != nil || !found {
 		return nil
@@ -475,7 +599,7 @@ func getFailureConditionTime(obj *unstructured.Unstructured) *metav1.Time {
 		t := metav1.NewTime(ts)
 		condType, _, _ := unstructured.NestedString(condMap, "type")
 		condStatus, _, _ := unstructured.NestedString(condMap, "status")
-		if condType == "Stalled" && condStatus == "True" {
+		if condType == "Stalled" && condStatus == condTrue {
 			if stalled == nil || ts.After(stalled.Time) {
 				stalled = &t
 			}
@@ -510,10 +634,43 @@ func (r *KustomizationHealthReconciler) writeHealthCheckStatus(ctx context.Conte
 // failures are reported by other sources (see classifyKustomizationFailures); it
 // is a witness too and is never set back to false here.
 func (r *KustomizationHealthReconciler) writeHealthCheckStatusWithFailures(ctx context.Context, healthCheck *rolloutv1alpha1.HealthCheck, newStatus rolloutv1alpha1.HealthStatus, newMessage string, errorTime *metav1.Time, observations []observation.Observation, failures []rolloutv1alpha1.HealthCheckFailure, deferred bool) (ctrl.Result, error) {
+	return r.writeHealthCheckStatusFrom(ctx, healthCheck, healthCheck.Status.DeepCopy(), newStatus, newMessage, errorTime, observations, failures, deferred)
+}
+
+// writeHealthCheckStatusFrom is writeHealthCheckStatusWithFailures for callers
+// that changed healthCheck.Status themselves before the write: before is the
+// status as read, so a write that changes nothing but lastEvaluatedTime can be
+// told apart and thinned.
+func (r *KustomizationHealthReconciler) writeHealthCheckStatusFrom(ctx context.Context, healthCheck *rolloutv1alpha1.HealthCheck, before *rolloutv1alpha1.HealthCheckStatus, newStatus rolloutv1alpha1.HealthStatus, newMessage string, errorTime *metav1.Time, observations []observation.Observation, failures []rolloutv1alpha1.HealthCheckFailure, deferred bool) (ctrl.Result, error) {
+	// The write carries the resourceVersion that was read. The object may have been written since (the
+	// generic reconciler's reset, another provider pass): a conflict means the verdict computed here
+	// was taken from a source reading older than that write, so it is NOT merged into the fresh status
+	// (it could be counted as the answer to a reset it predates). The reconcile starts over: the
+	// source is read again and evaluated again, on the fresh object, which is the base for every
+	// history field (healthySince, observed, failures, lastErrorTime), so none is lost.
+	res, err := r.writeHealthCheckStatusOnce(ctx, healthCheck, before, newStatus, newMessage, errorTime, observations, failures, deferred)
+	if err != nil && apierrors.IsConflict(err) {
+		return ctrl.Result{Requeue: true}, nil
+	}
+	return res, err
+}
+
+func (r *KustomizationHealthReconciler) writeHealthCheckStatusOnce(ctx context.Context, healthCheck *rolloutv1alpha1.HealthCheck, before *rolloutv1alpha1.HealthCheckStatus, newStatus rolloutv1alpha1.HealthStatus, newMessage string, errorTime *metav1.Time, observations []observation.Observation, failures []rolloutv1alpha1.HealthCheckFailure, deferred bool) (ctrl.Result, error) {
 	now := metav1.NewTime(r.Clock.Now())
 
+	// An error time comes from the inputs (a condition's transition time, an
+	// alert's activeAt, a container's termination time), never from the clock: a
+	// verdict of Unhealthy without one is held Pending, since an error stamped
+	// "now" would fail whichever attempt happens to be running.
+	verdict := newStatus // the provider's own: bake.Observe is told this one
+	if newStatus == rolloutv1alpha1.HealthStatusUnhealthy && errorTime == nil {
+		newStatus = rolloutv1alpha1.HealthStatusPending
+		newMessage = "Unhealthy, but the inputs carry no failure time yet: " + newMessage
+	}
+
 	// Check if status has changed
-	statusChanged := healthCheck.Status.Status != newStatus
+	prevStatus := healthCheck.Status.Status
+	statusChanged := prevStatus != newStatus
 
 	// Update status fields
 	healthCheck.Status.Status = newStatus
@@ -524,7 +681,19 @@ func (r *KustomizationHealthReconciler) writeHealthCheckStatusWithFailures(ctx c
 	}
 	healthCheck.Status.Observations = merged
 	if len(failures) > 0 {
-		healthCheck.Status.Failures = mergeFailures(healthCheck.Status.Failures, failures)
+		// Still present in this reading.
+		for i := range failures {
+			t := now
+			failures[i].LastSeenTime = &t
+		}
+		if prevStatus == rolloutv1alpha1.HealthStatusUnhealthy {
+			healthCheck.Status.Failures = mergeFailures(healthCheck.Status.Failures, failures)
+		} else {
+			// A new failure after a pause or recovery: merge into the record (it is a
+			// witness, never replaced), but an entry seen again starts over at the new
+			// firstSeenTime, so a consumer filtering by cutoff still sees it as new.
+			healthCheck.Status.Failures = mergeNewFailures(healthCheck.Status.Failures, failures)
+		}
 	}
 	if deferred && newStatus == rolloutv1alpha1.HealthStatusUnhealthy {
 		healthCheck.Status.FailuresDeferred = true
@@ -534,26 +703,56 @@ func (r *KustomizationHealthReconciler) writeHealthCheckStatusWithFailures(ctx c
 	if statusChanged {
 		healthCheck.Status.LastChangeTime = &now
 	}
+	// The health history a bake counts from.
+	observed := observedFrom(ctx)
+	floorOnRecovery(&healthCheck.Status, *before, verdict, now.Time, r.getRequeueInterval(healthCheck))
+	bake.Observe(&healthCheck.Status, verdict, observed, now.Time, healthCheck.CreationTimestamp.Time)
+	// A bake that keeps restarting explains itself: while the clock the last join restarted
+	// is what the bake counts, the message says how many new members and since when.
+	if o := healthCheck.Status.Observed; o != nil && o.Joined > 0 && observed != nil && verdict != rolloutv1alpha1.HealthStatusUnhealthy {
+		noun := observed.Noun
+		if noun == "" {
+			noun = "members"
+		}
+		suffix := fmt.Sprintf(" (%d new %s since %s", o.Joined, noun, o.Since.UTC().Format(time.RFC3339))
+		if hs := healthCheck.Status.HealthySince; hs != nil {
+			suffix += "; healthy since " + hs.UTC().Format(time.RFC3339)
+		}
+		msg := *healthCheck.Status.Message + suffix + ")"
+		healthCheck.Status.Message = &msg
+	}
 
-	// Set LastErrorTime to the actual failure condition timestamp so the rollout controller
-	// can determine whether the failure is pre- or post-retry without involving this controller.
-	// Fall back to now when the underlying object has no condition timestamp (e.g. no conditions
-	// set yet) so the rollout controller always has a valid timestamp to compare against.
-	if newStatus == rolloutv1alpha1.HealthStatusUnhealthy {
-		if errorTime != nil {
-			healthCheck.Status.LastErrorTime = errorTime
-		} else {
-			healthCheck.Status.LastErrorTime = &now
+	// When the objects' own ready time is what the clock counts from, the message says whose.
+	if observed != nil && observed.ReadySince != nil && observed.ReadyBy != "" && verdict == rolloutv1alpha1.HealthStatusHealthy {
+		if hs := healthCheck.Status.HealthySince; hs != nil && hs.Time.Equal(observed.ReadySince.Truncate(time.Second)) {
+			msg := *healthCheck.Status.Message + fmt.Sprintf(" (%s became ready at %s)", observed.ReadyBy, hs.UTC().Format(time.RFC3339))
+			healthCheck.Status.Message = &msg
 		}
 	}
+
+	// LastErrorTime is the time the failure began according to the inputs, so a
+	// consumer can tell an error of this attempt from an earlier one without
+	// involving this controller. It is a witness: it survives recovery.
+	// It only moves forward: another failing object with an older error time must
+	// not pull it back before a Rollout's cutoff and erase the witness.
+	if newStatus == rolloutv1alpha1.HealthStatusUnhealthy && errorTime != nil &&
+		(healthCheck.Status.LastErrorTime == nil || errorTime.After(healthCheck.Status.LastErrorTime.Time)) {
+		healthCheck.Status.LastErrorTime = errorTime
+	}
+
+	// Set requeue interval - use configured value or default to 30 seconds
+	requeueAfter := r.getRequeueInterval(healthCheck)
+
+	// No periodic stamp. A steady check writes nothing; a real change is written with its time.
+	if !changedForReal(before, &healthCheck.Status) {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+	healthCheck.Status.LastEvaluatedTime = &now
 
 	// Update the status
 	if err := r.Status().Update(ctx, healthCheck); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	// Set requeue interval - use configured value or default to 30 seconds
-	requeueAfter := r.getRequeueInterval(healthCheck)
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
@@ -657,11 +856,49 @@ func (r *KustomizationHealthReconciler) healthCheckReferencesKustomization(healt
 // SetupWithManager sets up the controller with the Manager.
 func (r *KustomizationHealthReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&rolloutv1alpha1.HealthCheck{}).
+		For(&rolloutv1alpha1.HealthCheck{}, healthCheckChanges()).
 		Watches(
 			&kustomizev1.Kustomization{},
 			handler.EnqueueRequestsFromMapFunc(r.findHealthChecksForKustomization),
 		).
 		Named("kustomizationhealth").
 		Complete(r)
+}
+
+type observedCtxKey struct{}
+
+// withObserved carries what the check observes (see bake.Observe) to the status write:
+// the write is shared by the Kustomization, HelmRelease and kstatus classes, each of
+// which has its own identity.
+func withObserved(ctx context.Context, o *bake.Observed) context.Context {
+	return context.WithValue(ctx, observedCtxKey{}, o)
+}
+
+func observedFrom(ctx context.Context) *bake.Observed {
+	o, _ := ctx.Value(observedCtxKey{}).(*bake.Observed)
+	return o
+}
+
+// kustomizationObserved is the identity of a Kustomization-class check: the applied
+// revision, the generation Flux last reconciled (the Ready condition's, else
+// status.observedGeneration) and the identities of the inventory workloads (UID and
+// template hash, never replicas). A Deployment whose new template only shows up one
+// reading after the revision changed is a second join, so the clock restarts when what
+// runs really changed; a scale (HPA) is none.
+func kustomizationObserved(ks *kustomizev1.Kustomization, workloads []string) *bake.Observed {
+	gen := ks.Status.ObservedGeneration
+	for _, c := range ks.Status.Conditions {
+		if c.Type == approvalReadyCondition && c.ObservedGeneration != 0 {
+			gen = c.ObservedGeneration
+		}
+	}
+	members := make([]string, 0, 2+len(workloads))
+	members = append(members,
+		"revision="+ks.Status.LastAppliedRevision,
+		"generation="+strconv.FormatInt(gen, 10),
+	)
+	for _, w := range workloads {
+		members = append(members, "workload="+w)
+	}
+	return &bake.Observed{Members: members, Noun: "changes"}
 }

@@ -1232,26 +1232,23 @@ var _ = Describe("KustomizationHealth updateHealthCheckStatus nil errorTime", fu
 		Expect(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})).To(Succeed())
 	})
 
-	It("sets LastErrorTime to now when unhealthy but errorTime is nil", func() {
+	It("holds the check Pending when unhealthy but the inputs carry no failure time: it never stamps the clock", func() {
 		reconciler := &KustomizationHealthReconciler{
 			Client: k8sClient,
 			Scheme: k8sClient.Scheme(),
 			Clock:  fakeClock,
 		}
 
-		By("calling updateHealthCheckStatus with nil errorTime")
 		msg := "no condition timestamps available"
 		_, err := reconciler.updateHealthCheckStatus(ctx, healthCheck,
 			rolloutv1alpha1.HealthStatusUnhealthy, msg, nil)
 		Expect(err).NotTo(HaveOccurred())
 
-		By("verifying LastErrorTime is set to the clock's current time")
 		updated := &rolloutv1alpha1.HealthCheck{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: healthCheck.Name, Namespace: namespace}, updated)).To(Succeed())
-		Expect(updated.Status.LastErrorTime).NotTo(BeNil(),
-			"LastErrorTime must be set even when the underlying resource has no condition timestamps")
-		Expect(updated.Status.LastErrorTime.Time).To(Equal(fakeClock.Now()),
-			"LastErrorTime must be stamped with the controller clock's current time")
+		Expect(updated.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusPending))
+		Expect(updated.Status.LastErrorTime).To(BeNil(), "an error time is an input's time, never now")
+		Expect(*updated.Status.Message).To(ContainSubstring("no failure time"))
 	})
 
 	It("uses the provided errorTime when it is non-nil", func() {

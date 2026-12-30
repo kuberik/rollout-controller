@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,7 @@ import (
 
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
 	"github.com/kuberik/rollout-controller/internal/releasecatalogue"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 )
@@ -76,6 +78,10 @@ type RolloutReconciler struct {
 	// served; a Rollout naming a kind that is not installed reports
 	// ReleaseSourceNotFound.
 	CatalogueAvailable bool
+	// APIReader reads straight from the API server, bypassing the cache. The decision
+	// that writes Succeeded is confirmed through it (see confirmBakedLive); nil means
+	// Client (the cache), which is what tests without a manager use.
+	APIReader client.Reader
 	// SourceReader reads release sources (unstructured). SetupWithManager sets
 	// it to the manager's cache; nil means Client.
 	SourceReader client.Reader
@@ -186,6 +192,7 @@ func (r *RolloutReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	// --- Bake time and health check gating logic (before deployment) ---
 	// Always evaluate bake status if there's a deployment history, but don't block deployment if WantedVersion is specified
+	var bakeRequeue time.Duration // when handleBakeTime wants to look again, for the manual path below
 	if len(rollout.Status.History) > 0 {
 		bakeStatus := rollout.Status.History[0].BakeStatus
 		if bakeStatus != nil {
@@ -195,6 +202,7 @@ func (r *RolloutReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 				if err != nil {
 					return result, err
 				}
+				bakeRequeue = result.RequeueAfter
 				// handleBakeTime refreshed rollout from its own status write, so a
 				// Failed here was written by this reconcile: the edge the automatic
 				// rollback decision runs on.
@@ -244,6 +252,11 @@ func (r *RolloutReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 					// even if no new deployment is needed - we'll check the specific version later after wantedRelease is determined
 				}
 			case rolloutv1alpha1.BakeStatusFailed:
+				// A check written a moment after the one the failure was decided on
+				// still failed this attempt: name it too.
+				if err := r.addLateFailedHealthChecks(ctx, req.Namespace, &rollout); err != nil {
+					return ctrl.Result{}, err
+				}
 				// An automatic rollback decided earlier but not finished (its deploy or
 				// status write failed): decide again on fresh state and finish it once.
 				// A person's intent in the meantime cancels it inside the decision.
@@ -401,6 +414,12 @@ func (r *RolloutReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 			(*rollout.Status.History[0].BakeStatus == rolloutv1alpha1.BakeStatusInProgress ||
 				*rollout.Status.History[0].BakeStatus == rolloutv1alpha1.BakeStatusDeploying) {
 			requeueAfter := r.calculateRequeueTime(&rollout)
+			if bakeRequeue > 0 {
+				// The bake's own answer (the earliest end among the selected checks) is
+				// what the clock has to wake the Rollout for; the legacy estimate knows
+				// only spec.bakeTime.
+				requeueAfter = bakeRequeue
+			}
 			log.Info("Manual deployment bake active, requeuing to monitor", "bakeStatus", *rollout.Status.History[0].BakeStatus, "requeueAfter", requeueAfter)
 			return ctrl.Result{RequeueAfter: requeueAfter}, nil
 		} else {
@@ -470,6 +489,7 @@ func (r *RolloutReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&rolloutv1alpha1.HealthCheck{},
 			handler.EnqueueRequestsFromMapFunc(r.findRolloutsForHealthCheck),
+			healthCheckChanges(),
 		).
 		Named("rollout").
 		Build(r)
@@ -716,51 +736,89 @@ func buildGateSummaries(
 // listHealthChecks lists all health checks matching the rollout's health check selector.
 // Returns the list of health checks and an error if any.
 func (r *RolloutReconciler) listHealthChecks(ctx context.Context, namespace string, rollout *rolloutv1alpha1.Rollout) ([]rolloutv1alpha1.HealthCheck, error) {
+	return listSelectedHealthChecks(ctx, r.Client, namespace, rollout)
+}
+
+// liveClient is Client with Get and List answered by the APIReader when there is one.
+func (r *RolloutReconciler) liveClient() client.Client {
+	if r.APIReader == nil {
+		return r.Client
+	}
+	return readThrough{Client: r.Client, reader: r.APIReader}
+}
+
+// readThrough reads through an uncached reader and writes through the client.
+type readThrough struct {
+	client.Client
+	reader client.Reader
+}
+
+func (c readThrough) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return c.reader.Get(ctx, key, obj, opts...)
+}
+
+func (c readThrough) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return c.reader.List(ctx, list, opts...)
+}
+
+// confirmBakedLive judges the selected checks again on uncached reads and reports
+// whether every one is still Baked. Cost: one HealthCheck list per selected namespace
+// (plus one namespace list when the selector has a namespace selector), made only at
+// the reconcile that is about to write Succeeded.
+func (r *RolloutReconciler) confirmBakedLive(ctx context.Context, namespace string, rollout *rolloutv1alpha1.Rollout, cutoff time.Time, percent *int32, recovery bool, now time.Time) (bool, error) {
+	checks, err := listSelectedHealthChecks(ctx, r.APIReader, namespace, rollout)
+	if err != nil {
+		return false, err
+	}
+	for i := range checks {
+		hc := &checks[i]
+		hcCutoff := cutoff
+		if recovery && hc.Status.LastErrorTime != nil && hc.Status.LastErrorTime.Time.After(cutoff) {
+			hcCutoff = hc.Status.LastErrorTime.Time
+		}
+		res := bake.EvaluateFor(hc.Status, bakeSpecFor(rollout, hc), hcCutoff, readerOf(rollout), percent, now)
+		if !res.Baked && !res.NotApplicable {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// listSelectedHealthChecks is the HealthChecks the Rollout's healthCheckSelector selects (see
+// selectionOf: no selector selects none).
+func listSelectedHealthChecks(ctx context.Context, c client.Reader, namespace string, rollout *rolloutv1alpha1.Rollout) ([]rolloutv1alpha1.HealthCheck, error) {
 	log := logf.FromContext(ctx)
 
-	// If no health check selector is configured, return empty list
-	if rollout.Spec.HealthCheckSelector == nil || rollout.Spec.HealthCheckSelector.GetSelector() == nil {
-		return []rolloutv1alpha1.HealthCheck{}, nil
-	}
-
-	selector, err := metav1.LabelSelectorAsSelector(rollout.Spec.HealthCheckSelector.GetSelector())
+	sel, err := selectionOf(rollout)
 	if err != nil {
 		log.Error(err, "Invalid healthCheckSelector")
 		return nil, fmt.Errorf("invalid health check selector: %w", err)
 	}
+	if sel == nil {
+		return []rolloutv1alpha1.HealthCheck{}, nil
+	}
 
 	// Determine which namespaces to search for HealthChecks
-	var namespaces []string
-	if rollout.Spec.HealthCheckSelector.GetNamespaceSelector() != nil {
-		// Use namespace selector to find matching namespaces
-		namespaceSelector, err := metav1.LabelSelectorAsSelector(rollout.Spec.HealthCheckSelector.GetNamespaceSelector())
-		if err != nil {
-			log.Error(err, "Invalid namespaceSelector")
-			return nil, fmt.Errorf("invalid namespace selector: %w", err)
-		}
-
-		// List all namespaces and filter by selector
+	namespaces := []string{namespace}
+	if sel.namespaces != nil {
 		namespaceList := &corev1.NamespaceList{}
-		if err := r.List(ctx, namespaceList); err != nil {
+		if err := c.List(ctx, namespaceList); err != nil {
 			log.Error(err, "Failed to list namespaces")
 			return nil, fmt.Errorf("failed to list namespaces: %w", err)
 		}
-
+		namespaces = nil
 		for _, ns := range namespaceList.Items {
-			if namespaceSelector.Matches(labels.Set(ns.Labels)) {
+			if sel.namespaces.Matches(labels.Set(ns.Labels)) {
 				namespaces = append(namespaces, ns.Name)
 			}
 		}
-	} else {
-		// Default to same namespace as rollout
-		namespaces = []string{namespace}
 	}
 
 	// Collect HealthChecks from all matching namespaces
 	var allHealthChecks []rolloutv1alpha1.HealthCheck
 	for _, ns := range namespaces {
 		hcList := &rolloutv1alpha1.HealthCheckList{}
-		if err := r.List(ctx, hcList, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		if err := c.List(ctx, hcList, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: sel.labels}); err != nil {
 			log.Error(err, "Failed to list HealthChecks", "namespace", ns)
 			continue
 		}
@@ -783,13 +841,56 @@ func snapshotObservations(in []rolloutv1alpha1.HealthCheckObservation) []rollout
 	return out
 }
 
+// pendingBakePoll is how often a bake looks at a check that has not started baking.
+const pendingBakePoll = 10 * time.Second
+
+// lateFailureWindow is how long after a bake failed on an error a check that also
+// failed this attempt is still added to the record: checks are written one by one, so
+// the Rollout can decide on the first before the second lands.
+const lateFailureWindow = time.Minute
+
+// addLateFailedHealthChecks names, in the open failed entry, the selected checks
+// that failed this attempt but were not yet written when the Rollout decided. Only
+// an entry that failed on a reported error, and only shortly after; once a deploy
+// replaces it as History[0] it is left alone.
+func (r *RolloutReconciler) addLateFailedHealthChecks(ctx context.Context, namespace string, rollout *rolloutv1alpha1.Rollout) error {
+	if len(rollout.Status.History) == 0 {
+		return nil
+	}
+	entry := &rollout.Status.History[0]
+	if entry.BakeStatus == nil || *entry.BakeStatus != rolloutv1alpha1.BakeStatusFailed || entry.BakeEndTime == nil ||
+		len(entry.FailedHealthChecks) == 0 || r.now().Sub(entry.BakeEndTime.Time) > lateFailureWindow ||
+		entry.BakeStatusMessage == nil || !strings.HasPrefix(*entry.BakeStatusMessage, "A HealthCheck reported an error") {
+		return nil
+	}
+	all, err := r.listHealthChecks(ctx, namespace, rollout)
+	if err != nil {
+		return err
+	}
+	named := map[string]bool{}
+	for _, f := range entry.FailedHealthChecks {
+		named[f.Namespace+"/"+f.Name] = true
+	}
+	added := false
+	for _, f := range r.collectFailedHealthChecks(all, bakeCutoff(entry), rollbackThreshold(rollout)) {
+		if !named[f.Namespace+"/"+f.Name] {
+			entry.FailedHealthChecks = append(entry.FailedHealthChecks, f)
+			added = true
+		}
+	}
+	if !added {
+		return nil
+	}
+	return r.Status().Update(ctx, rollout)
+}
+
 // collectFailedHealthChecks collects all health checks that have failed after the deployment time.
 // It returns health checks that have LastErrorTime after deployTime.
 func (r *RolloutReconciler) collectFailedHealthChecks(allHealthChecks []rolloutv1alpha1.HealthCheck, deployTime time.Time, threshold rolloutv1alpha1.RollbackSeverity) []rolloutv1alpha1.FailedHealthCheck {
 	var failedHealthChecks []rolloutv1alpha1.FailedHealthCheck
 
 	for _, hc := range allHealthChecks {
-		if hc.Status.LastErrorTime != nil && !hc.Status.LastErrorTime.Time.Before(deployTime) {
+		if hc.Status.LastErrorTime != nil && hc.Status.LastErrorTime.Time.After(deployTime) {
 			failedHC := rolloutv1alpha1.FailedHealthCheck{
 				Name:         hc.Name,
 				Namespace:    hc.Namespace,
@@ -806,57 +907,106 @@ func (r *RolloutReconciler) collectFailedHealthChecks(allHealthChecks []rolloutv
 	return failedHealthChecks
 }
 
-// collectUnhealthyHealthChecks collects all health checks that are not healthy or don't meet bake start requirements.
-// This is used when deploy timeout occurs before bake can start.
-func (r *RolloutReconciler) collectUnhealthyHealthChecks(allHealthChecks []rolloutv1alpha1.HealthCheck, deployTime time.Time, threshold rolloutv1alpha1.RollbackSeverity) []rolloutv1alpha1.FailedHealthCheck {
-	var failedHealthChecks []rolloutv1alpha1.FailedHealthCheck
-
-	for _, hc := range allHealthChecks {
-		// Check if health check is not healthy
-		if hc.Status.Status != rolloutv1alpha1.HealthStatusHealthy {
-			failedHC := rolloutv1alpha1.FailedHealthCheck{
-				Name:         hc.Name,
-				Namespace:    hc.Namespace,
-				Observations: snapshotObservations(hc.Status.Observations),
-			}
-			if hc.Status.Message != nil {
-				failedHC.Message = hc.Status.Message
-			} else {
-				msg := fmt.Sprintf("Status: %s", hc.Status.Status)
-				failedHC.Message = &msg
-			}
-			// A check that is not Healthy at the deadline did not become ready.
-			recordVerdicts(&failedHC, &hc, []rolloutv1alpha1.HealthCheckFailure{notReadyEntry(&hc)}, threshold, deployTime)
-			failedHealthChecks = append(failedHealthChecks, failedHC)
-			continue
-		}
-
-		// Check if LastChangeTime is missing or not newer than deployment time
-		if hc.Status.LastChangeTime == nil {
-			msg := "LastChangeTime is not set"
-			failedHC := rolloutv1alpha1.FailedHealthCheck{
-				Name:         hc.Name,
-				Namespace:    hc.Namespace,
-				Message:      &msg,
-				Observations: snapshotObservations(hc.Status.Observations),
-			}
-			failedHealthChecks = append(failedHealthChecks, failedHC)
-			continue
-		}
-
-		if !hc.Status.LastChangeTime.Time.After(deployTime) {
-			msg := fmt.Sprintf("LastChangeTime (%s) is not newer than deployment time", hc.Status.LastChangeTime.Time.Format(time.RFC3339))
-			failedHC := rolloutv1alpha1.FailedHealthCheck{
-				Name:         hc.Name,
-				Namespace:    hc.Namespace,
-				Message:      &msg,
-				Observations: snapshotObservations(hc.Status.Observations),
-			}
-			failedHealthChecks = append(failedHealthChecks, failedHC)
-		}
+// restartedClock says whether a check that failed TimedOut had started its bake in this
+// attempt and lost it (the bake must finish before the deadline): it is Healthy now, or
+// its clock (healthySince) is set. When it is, at is the time its clock last restarted: its
+// healthySince, or else the last reading that was not Healthy. A check that never became
+// Healthy has no clock to speak of.
+func restartedClock(hc *rolloutv1alpha1.HealthCheck) (at time.Time, restarted bool) {
+	if hc.Status.HealthySince != nil {
+		return hc.Status.HealthySince.Time, true
 	}
+	if hc.Status.Status == rolloutv1alpha1.HealthStatusHealthy {
+		if hc.Status.LastNotHealthyTime != nil {
+			return hc.Status.LastNotHealthyTime.Time, true
+		}
+		if hc.Status.LastChangeTime != nil {
+			return hc.Status.LastChangeTime.Time, true
+		}
+		return time.Time{}, true
+	}
+	return time.Time{}, false
+}
 
-	return failedHealthChecks
+// bakeNotFinishedSentence is the headline "HealthCheck ns/name did not finish its 3m bake before
+// the 18m timeout." and one clause for the state at the deadline: "Its clock restarted, last at
+// 12:04:10 UTC (why)." when a clock was running, or "It was Pending: <the check's own message>."
+// when it never got going. The reason is the check's own message while it is not Healthy. ok is
+// false for a check with no bake time (nothing to finish): the old wording stays.
+func bakeNotFinishedSentence(hc *rolloutv1alpha1.HealthCheck, spec *rolloutv1alpha1.BakeSpec, percent *int32) (string, bool) {
+	length := bake.Length(spec, percent)
+	if length <= 0 || spec.Timeout == nil {
+		return "", false
+	}
+	msg := fmt.Sprintf("HealthCheck %s/%s did not finish its %s bake before the %s timeout.", hc.Namespace, hc.Name,
+		shortDuration(length), shortDuration(spec.Timeout.Duration))
+	why := ""
+	if hc.Status.Status != rolloutv1alpha1.HealthStatusHealthy && hc.Status.Message != nil && *hc.Status.Message != "" {
+		why = strings.TrimRight(*hc.Status.Message, ". ")
+	}
+	at, restarted := restartedClock(hc)
+	switch {
+	case restarted && !at.IsZero():
+		msg += " Its clock restarted, last at " + at.UTC().Format("15:04:05") + " UTC"
+		if why != "" {
+			msg += " (" + why + ")"
+		}
+		msg += "."
+	case restarted:
+	default:
+		status := string(hc.Status.Status)
+		if status == "" {
+			status = phasePending
+		}
+		msg += " It was " + status
+		if why != "" {
+			msg += ": " + why
+		}
+		msg += "."
+	}
+	return msg, true
+}
+
+// shortDuration is 3m, 18m, 1h30m, 45s: a duration as a person writes it.
+func shortDuration(d time.Duration) string {
+	s := strings.Replace(d.String(), "m0s", "m", 1)
+	return strings.Replace(s, "h0m", "h", 1)
+}
+
+// collectNotStartedHealthChecks records the checks that failed TimedOut: only the checks whose
+// own result is Failed, never the innocent ones that happen to be Healthy or Baking. Every one
+// of them gets a failure entry, built from the Evaluate result and not from what the check reads
+// now: a check that is Healthy at the deadline but whose bake never finished (its clock kept
+// restarting) is as much a failure of the release as one that was not Healthy in time, and
+// AutoRollback treats both the same way (same kind, the check's own severity).
+func (r *RolloutReconciler) collectNotStartedHealthChecks(rollout *rolloutv1alpha1.Rollout, failedChecks []*rolloutv1alpha1.HealthCheck, cutoff time.Time, percent *int32, threshold rolloutv1alpha1.RollbackSeverity) []rolloutv1alpha1.FailedHealthCheck {
+	out := make([]rolloutv1alpha1.FailedHealthCheck, 0, len(failedChecks))
+	for _, hc := range failedChecks {
+		failedHC := rolloutv1alpha1.FailedHealthCheck{
+			Name:         hc.Name,
+			Namespace:    hc.Namespace,
+			Observations: snapshotObservations(hc.Status.Observations),
+		}
+		if hc.Status.Message != nil {
+			failedHC.Message = hc.Status.Message
+		} else {
+			msg := fmt.Sprintf("Status: %s", hc.Status.Status)
+			failedHC.Message = &msg
+		}
+		entry := notReadyEntry(hc)
+		if spec := bakeSpecFor(rollout, hc); spec != nil && spec.Timeout != nil {
+			if why, ok := bakeNotFinishedSentence(hc, spec, percent); ok {
+				entry.Reason = "BakeNotFinished"
+				entry.Message = why
+				if hc.Status.Status == rolloutv1alpha1.HealthStatusHealthy {
+					failedHC.Message = &why // the check's own message ("all healthy") says nothing about the failure
+				}
+			}
+		}
+		recordVerdicts(&failedHC, hc, []rolloutv1alpha1.HealthCheckFailure{entry}, threshold, cutoff)
+		out = append(out, failedHC)
+	}
+	return out
 }
 
 // evaluateHealthChecks checks if health checks are healthy and returns whether deployment should proceed.
@@ -1196,8 +1346,12 @@ func (r *RolloutReconciler) deployRelease(ctx context.Context, rollout *rolloutv
 
 	nextID := r.getNextHistoryID(rollout)
 	now := metav1.Time{Time: r.now()}
+	// A deployment's first try is attempt 1: attempt counts the tries of THAT deployment, a retry
+	// of the entry raises it. A try is identified by the pair (id, attempt); tries are ordered
+	// lexicographically on it.
 	rollout.Status.History = append([]rolloutv1alpha1.DeploymentHistoryEntry{{
 		ID:                k8sptr.To(nextID),
+		Attempt:           1,
 		Version:           versionInfo,
 		Timestamp:         now,
 		Message:           &deploymentMessage,
@@ -1380,6 +1534,54 @@ func (r *RolloutReconciler) holdForDeferredFailures(ctx context.Context, rollout
 	return true, ctrl.Result{RequeueAfter: min(max(left, time.Second), deferredFailureRequeue)}, nil
 }
 
+// bakeSpecFor is the bake that applies to one selected check: its own spec.bake,
+// or, for a check without one, the Rollout's legacy bakeTime and deployTimeout
+// (bakeTime is the length), so one function judges both. The timeout is absolute, from
+// the attempt's start; deployTimeout was the time allowed for the bake to start, so the legacy
+// timeout is bakeTime + deployTimeout and no existing Rollout starts failing earlier. nil when
+// neither is set.
+func bakeSpecFor(rollout *rolloutv1alpha1.Rollout, hc *rolloutv1alpha1.HealthCheck) *rolloutv1alpha1.BakeSpec {
+	if hc.Spec.Bake != nil {
+		return hc.Spec.Bake
+	}
+	if rollout.Spec.BakeTime == nil && rollout.Spec.DeployTimeout == nil {
+		return nil
+	}
+	spec := &rolloutv1alpha1.BakeSpec{Time: rollout.Spec.BakeTime}
+	if rollout.Spec.DeployTimeout != nil {
+		t := rollout.Spec.DeployTimeout.Duration
+		if rollout.Spec.BakeTime != nil {
+			t += rollout.Spec.BakeTime.Duration
+		}
+		spec.Timeout = &metav1.Duration{Duration: t}
+	}
+	return spec
+}
+
+// bakeCutoff is when the attempt began: the deploy, or the retry that followed it.
+func bakeCutoff(entry *rolloutv1alpha1.DeploymentHistoryEntry) time.Time {
+	t := entry.Timestamp.Time
+	if entry.LastRetryTimestamp != nil && entry.LastRetryTimestamp.Time.After(t) {
+		t = entry.LastRetryTimestamp.Time
+	}
+	return t
+}
+
+// bakePercent is spec.patches.bakePercent when the deployed release is a patch.
+func bakePercent(rollout *rolloutv1alpha1.Rollout, entry *rolloutv1alpha1.DeploymentHistoryEntry) *int32 {
+	if entry.Version.Patches == "" || rollout.Spec.Patches == nil {
+		return nil
+	}
+	return rollout.Spec.Patches.BakePercent
+}
+
+// handleBakeTime decides the open deployment from the status of the selected
+// checks alone: nothing about a bake is stored. Every selected check is judged by
+// pkg/bake.Evaluate against the cutoff (the deploy or the retry), the patch scale
+// and its own spec.bake (or the Rollout's legacy bakeTime/deployTimeout). The
+// deployment is Succeeded when every check is Baked and the release is fully out
+// (the release guard); Failed when any check failed, unless the Rollout is in
+// recovery mode.
 func (r *RolloutReconciler) handleBakeTime(ctx context.Context, namespace string, rollout *rolloutv1alpha1.Rollout) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	now := r.now()
@@ -1398,131 +1600,109 @@ func (r *RolloutReconciler) handleBakeTime(ctx context.Context, namespace string
 		return ctrl.Result{}, nil
 	}
 
-	deployTime := currentEntry.Timestamp.Time
+	cutoff := bakeCutoff(currentEntry)
+	percent := bakePercent(rollout, currentEntry)
+	recovery := meta.IsStatusConditionTrue(rollout.Status.Conditions, rolloutv1alpha1.RolloutBakeFailureDisabled)
 
-	// errorCutoff is the later of the deployment time and any retry timestamp.
-	// Health check LastErrorTime values are now actual condition timestamps, so comparing
-	// against the retry time (not just deploy time) correctly ignores pre-retry failures.
-	errorCutoff := deployTime
-	if currentEntry.LastRetryTimestamp != nil && currentEntry.LastRetryTimestamp.Time.After(errorCutoff) {
-		errorCutoff = currentEntry.LastRetryTimestamp.Time
-	}
-
-	// Check health checks to determine if bake can start
 	allHealthChecks, err := r.listHealthChecks(ctx, namespace, rollout)
 	if err != nil {
 		log.Error(err, "Failed to list health checks")
 		return ctrl.Result{}, r.updateRolloutStatusOnError(ctx, rollout, "HealthCheckListFailed", err.Error())
 	}
 
-	// Check deployTimeout - if bake hasn't started within deployTimeout, mark as failed
-	// But only if the previous entry was successful (or doesn't exist)
-	if rollout.Spec.DeployTimeout != nil && currentEntry.BakeStartTime == nil {
-		// Bake hasn't started yet - check if deployTimeout has been exceeded.
-		// Use errorCutoff (max of deployTime and lastRetryTimestamp) so a retry
-		// gets a fresh timeout window instead of inheriting the original deadline.
-		if now.After(errorCutoff.Add(rollout.Spec.DeployTimeout.Duration)) {
-			// Recovery mode (BakeFailureDisabled=True, set at deploy start) suppresses failure.
-			shouldFail := !meta.IsStatusConditionTrue(rollout.Status.Conditions, rolloutv1alpha1.RolloutBakeFailureDisabled)
-			if !shouldFail {
-				log.Info("Rollout is in recovery mode (BakeFailureDisabled=True); not failing despite deploy timeout")
-			}
-
-			if shouldFail {
-				log.Info("Deploy timeout reached before bake could start, marking rollout as failed")
-				currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusFailed)
-				currentEntry.BakeStatusMessage = k8sptr.To("Deploy timeout reached before bake could start (health checks did not become healthy in time).")
-				currentEntry.BakeEndTime = &metav1.Time{Time: now}
-
-				// Collect unhealthy health checks that prevented bake from starting.
-				// errorCutoff excludes pre-retry stale failures from the record.
-				currentEntry.FailedHealthChecks = r.collectUnhealthyHealthChecks(allHealthChecks, errorCutoff, rollbackThreshold(rollout))
-
-				meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
-					Type:               rolloutv1alpha1.RolloutReady,
-					Status:             metav1.ConditionFalse,
-					LastTransitionTime: metav1.Now(),
-					Reason:             reasonBakeTimeFailed,
-					Message:            "Deploy timeout reached before bake could start (health checks did not become healthy in time).",
-				})
-
-				// Emit event for deploy timeout
-				if r.Recorder != nil {
-					r.Recorder.Event(rollout, corev1.EventTypeWarning, reasonBakeTimeFailed, "Deploy timeout reached before bake could start (health checks did not become healthy in time).")
-				}
-
-				return ctrl.Result{}, r.Status().Update(ctx, rollout)
-			}
+	type judged struct {
+		hc  *rolloutv1alpha1.HealthCheck
+		res bake.Result
+	}
+	var results []judged
+	for i := range allHealthChecks {
+		hc := &allHealthChecks[i]
+		// In recovery mode (a rollback, or a deploy during an incident) an error is
+		// not a failure, and lastErrorTime is a witness that survives the repair: left
+		// at the attempt's cutoff, a check that failed after it could never be Baked,
+		// so the attempt could never complete. The error instead restarts the
+		// check's bake: it counts from the error.
+		hcCutoff := cutoff
+		if recovery && hc.Status.LastErrorTime != nil && hc.Status.LastErrorTime.Time.After(cutoff) {
+			hcCutoff = hc.Status.LastErrorTime.Time
 		}
+		results = append(results, judged{hc, bake.EvaluateFor(hc.Status, bakeSpecFor(rollout, hc), hcCutoff, readerOf(rollout), percent, now)})
+	}
+	if len(results) == 0 && rollout.Spec.BakeTime != nil {
+		// No checks to judge: the bake time runs from the start of the attempt.
+		spec := bakeSpecFor(rollout, &rolloutv1alpha1.HealthCheck{})
+		st := rolloutv1alpha1.HealthCheckStatus{
+			Status: rolloutv1alpha1.HealthStatusHealthy, HealthySince: &metav1.Time{Time: cutoff},
+			LastEvaluatedTime: &metav1.Time{Time: now},
+		}
+		results = append(results, judged{nil, bake.Evaluate(st, spec, cutoff, percent, now)})
 	}
 
-	// Check if any health check has reported an error after the error cutoff.
-	// LastErrorTime carries the actual failure condition timestamp, so comparing against
-	// errorCutoff (max of deployTime and retryTime) naturally ignores pre-retry failures.
-	healthCheckError := false
-	if len(allHealthChecks) > 0 {
-		for _, hc := range allHealthChecks {
-			if hc.Status.LastErrorTime != nil && !hc.Status.LastErrorTime.Time.Before(errorCutoff) {
-				healthCheckError = true
-				log.Info("HealthCheck error detected after deployment", "name", hc.Name, "namespace", hc.Namespace, "lastErrorTime", hc.Status.LastErrorTime, "errorCutoff", errorCutoff)
-				break
-			}
+	// A failure. A check that reports an error is held for the RolloutTests to say
+	// why when automatic rollback is on (see holdForDeferredFailures).
+	// Unhealthy takes precedence over TimedOut, whatever the order of the checks.
+	var failed *judged
+	rank := map[string]int{bake.ReasonUnhealthy: 2, bake.ReasonTimedOut: 1}
+	for i := range results {
+		if results[i].res.Failed && (failed == nil || rank[results[i].res.Reason] > rank[failed.res.Reason]) {
+			failed = &results[i]
 		}
 	}
-
-	// If a health check error is detected, mark as failed unless the rollout is in
-	// recovery mode (BakeFailureDisabled=True, set at deploy start).
-	if healthCheckError {
-		shouldFail := !meta.IsStatusConditionTrue(rollout.Status.Conditions, rolloutv1alpha1.RolloutBakeFailureDisabled)
-		if !shouldFail {
-			log.Info("Rollout is in recovery mode (BakeFailureDisabled=True); not failing despite health check error")
+	var failedChecks []*rolloutv1alpha1.HealthCheck
+	for i := range results {
+		if results[i].res.Failed && results[i].hc != nil && results[i].res.Reason == failed.res.Reason {
+			failedChecks = append(failedChecks, results[i].hc)
 		}
-
-		// A check that is Unhealthy only because its failures are left to the
-		// RolloutTests gets a short grace for them to report: the record is frozen
-		// at the first failed pass, and without their entries the tests' rollback
-		// switch could not decide.
-		if shouldFail && autoRollbackEnabled(rollout) {
-			if hc := deferredFailureCheck(allHealthChecks, errorCutoff); hc != nil {
-				if hold, res, err := r.holdForDeferredFailures(ctx, rollout, hc, errorCutoff, now); hold || err != nil {
+	}
+	if failed != nil && !recovery {
+		if failed.res.Reason == bake.ReasonUnhealthy && autoRollbackEnabled(rollout) {
+			if hc := deferredFailureCheck(allHealthChecks, cutoff); hc != nil {
+				if hold, res, err := r.holdForDeferredFailures(ctx, rollout, hc, cutoff, now); hold || err != nil {
 					return res, err
 				}
 			}
 		}
-
-		if shouldFail {
-			log.Info("Health check error detected, marking rollout as failed")
-			currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusFailed)
-			errorMsg := "A HealthCheck reported an error after deployment."
+		var msg string
+		var records []rolloutv1alpha1.FailedHealthCheck
+		legacy := failed.hc == nil || failed.hc.Spec.Bake == nil
+		switch failed.res.Reason {
+		case bake.ReasonUnhealthy:
+			msg = "A HealthCheck reported an error after deployment."
 			if currentEntry.BakeStartTime != nil {
-				errorMsg = "A HealthCheck reported an error after bake started."
+				msg = "A HealthCheck reported an error after bake started."
 			}
-			currentEntry.BakeStatusMessage = &errorMsg
-			currentEntry.BakeEndTime = &metav1.Time{Time: now}
-
-			// Collect all failed health checks with their messages
-			currentEntry.FailedHealthChecks = r.collectFailedHealthChecks(allHealthChecks, errorCutoff, rollbackThreshold(rollout))
-
-			meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
-				Type:               rolloutv1alpha1.RolloutReady,
-				Status:             metav1.ConditionFalse,
-				LastTransitionTime: metav1.Now(),
-				Reason:             reasonBakeTimeFailed,
-				Message:            errorMsg,
-			})
-
-			// Emit event for bake time failure
-			if r.Recorder != nil {
-				r.Recorder.Event(rollout, corev1.EventTypeWarning, reasonBakeTimeFailed, errorMsg)
+			records = r.collectFailedHealthChecks(allHealthChecks, cutoff, rollbackThreshold(rollout))
+		default: // TimedOut
+			msg = "Health checks were not Healthy within deployTimeout."
+			if !legacy {
+				msg = fmt.Sprintf("HealthCheck %s/%s was not Healthy within its timeout.", failed.hc.Namespace, failed.hc.Name)
 			}
-
-			err := r.Status().Update(ctx, rollout)
-			if err != nil {
-				log.Error(err, "Failed to update rollout status")
-				return ctrl.Result{}, err
+			// A check whose bake did not finish before the deadline says so, and why.
+			if failed.hc != nil {
+				if spec := bakeSpecFor(rollout, failed.hc); spec != nil && spec.Timeout != nil {
+					if why, ok := bakeNotFinishedSentence(failed.hc, spec, percent); ok {
+						msg = why
+					}
+				}
 			}
-			return ctrl.Result{}, nil
+			records = r.collectNotStartedHealthChecks(rollout, failedChecks, cutoff, percent, rollbackThreshold(rollout))
 		}
+		log.Info("Bake failed", "reason", failed.res.Reason)
+		currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusFailed)
+		currentEntry.BakeStatusMessage = &msg
+		currentEntry.BakeEndTime = &metav1.Time{Time: now}
+		currentEntry.FailedHealthChecks = records
+		meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
+			Type:               rolloutv1alpha1.RolloutReady,
+			Status:             metav1.ConditionFalse,
+			LastTransitionTime: metav1.Now(),
+			Reason:             reasonBakeTimeFailed,
+			Message:            msg,
+		})
+		if r.Recorder != nil {
+			r.Recorder.Event(rollout, corev1.EventTypeWarning, reasonBakeTimeFailed, msg)
+		}
+		return ctrl.Result{}, r.Status().Update(ctx, rollout)
 	}
 
 	if c := meta.FindStatusCondition(rollout.Status.Conditions, rolloutv1alpha1.RolloutAutoRollback); c != nil && c.Reason == autoRollbackWaiting {
@@ -1533,223 +1713,138 @@ func (r *RolloutReconciler) handleBakeTime(ctx context.Context, namespace string
 		currentEntry = &rollout.Status.History[0]
 	}
 
-	// Check if all healthchecks are healthy and LastChangeTime is newer than deployment time
-	canStartBake := true
-
-	if len(allHealthChecks) > 0 {
-		for _, hc := range allHealthChecks {
-			// Check if health check is healthy
-			if hc.Status.Status != rolloutv1alpha1.HealthStatusHealthy {
-				canStartBake = false
-				log.Info("HealthCheck not healthy", "name", hc.Name, "namespace", hc.Namespace, "status", hc.Status.Status)
-				break
-			}
-
-			// Check if LastChangeTime is newer than deployment time
-			if hc.Status.LastChangeTime == nil {
-				canStartBake = false
-				log.Info("HealthCheck has no LastChangeTime", "name", hc.Name, "namespace", hc.Namespace)
-				break
-			}
-
-			if hc.Status.LastChangeTime.Time.Before(errorCutoff) {
-				canStartBake = false
-				log.Info("HealthCheck LastChangeTime is not newer than error cutoff", "name", hc.Name, "namespace", hc.Namespace, "lastChangeTime", hc.Status.LastChangeTime.Time, "errorCutoff", errorCutoff)
-				break
-			}
+	allBaked, started := true, len(results) == 0
+	requeue := time.Duration(0)
+	waiting := false
+	var holdMsg string
+	for _, j := range results {
+		if j.res.NotApplicable {
+			// Observes nothing (a selector that selects no object): nothing to wait for, and it
+			// cannot fail the attempt. Satisfied; not part of "all checks Baked".
+			started = true
+			continue
 		}
-	} else {
-		// If no health checks found, consider them healthy (empty set is always healthy)
-		canStartBake = true
+		if !j.res.Baked {
+			allBaked = false
+		}
+		if j.res.Baked || j.res.Reason == "Baking" {
+			started = true
+		}
+		if j.res.Reason == "Pending" {
+			waiting = true
+		}
+		if j.res.Remaining > 0 && (requeue == 0 || j.res.Remaining < requeue) {
+			requeue = j.res.Remaining
+		}
+		// A selected check that is not Healthy is waited for; the bake clock does not
+		// stop for it (a Pending reading is not an error), a real change restarts it.
+		if j.hc != nil && !j.res.Failed && j.hc.Status.Status != rolloutv1alpha1.HealthStatusHealthy && holdMsg == "" {
+			holdMsg = fmt.Sprintf("Waiting for health check %s/%s to be Healthy (%s).", j.hc.Namespace, j.hc.Name, statusOrPending(j.hc.Status.Status))
+		}
+	}
+	if requeue == 0 {
+		requeue = pendingBakePoll // only an event moves it; look again in a while
+	}
+	if waiting && requeue > pendingBakePoll {
+		// A check that is not Baking yet is waiting for its first reading after the
+		// cutoff, and a reading that changes nothing but lastEvaluatedTime sends no
+		// event (see healthCheckChanges): only the clock sees it. Another check's far
+		// deadline must not decide when the clock looks.
+		requeue = pendingBakePoll
+	}
+	if requeue < time.Second {
+		requeue = time.Second
 	}
 
-	// If bake hasn't started yet, try to start it if conditions are met
-	if currentEntry.BakeStartTime == nil {
-		if canStartBake {
-			// All healthchecks are healthy and LastChangeTime is newer than deployment time - start bake
-			log.Info("All health checks are healthy, starting bake")
-			currentEntry.BakeStartTime = &metav1.Time{Time: now}
-			// Transition from Deploying to InProgress when bake actually starts
-			currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusInProgress)
-			bakeStartMsg := "Bake started, monitoring for errors."
-			currentEntry.BakeStatusMessage = &bakeStartMsg
-
-			// Emit event for bake time start
-			if r.Recorder != nil {
-				r.Recorder.Event(rollout, corev1.EventTypeNormal, "BakeTimeStarted", "Bake time started, monitoring for errors.")
-			}
-
-			// Update status and continue to check bake completion
-			if err := r.Status().Update(ctx, rollout); err != nil {
-				log.Error(err, "Failed to update rollout status")
+	before := currentEntry.DeepCopy()
+	if allBaked {
+		// Succeeded is the one decision that cannot be taken back, and a cache one version
+		// behind may still show the checks and the release as they were before they broke
+		// Confirm it once, here, on live reads.
+		if r.APIReader != nil {
+			ok, err := r.confirmBakedLive(ctx, namespace, rollout, cutoff, percent, recovery, now)
+			if err != nil {
 				return ctrl.Result{}, err
 			}
-			// The update refreshed rollout from the server response; re-point at the live entry.
-			currentEntry = &rollout.Status.History[0]
-		} else {
-			log.Info("Waiting for health checks to become healthy before starting bake")
-			// Calculate requeue time based on deployTimeout if set
-			var requeueAfter time.Duration
-			if rollout.Spec.DeployTimeout != nil {
-				deployTime := currentEntry.Timestamp.Time
-				requeueAfter = deployTime.Add(rollout.Spec.DeployTimeout.Duration).Sub(now)
-				if requeueAfter <= 0 {
-					requeueAfter = 1 * time.Second
-				}
-			} else {
-				requeueAfter = 10 * time.Second
-			}
-			return ctrl.Result{RequeueAfter: requeueAfter}, nil
-		}
-	}
-
-	// Bake has started. The bake succeeds only when every selected health check
-	// is Healthy at the end; the bake clock does not run while any check is not Healthy.
-	var notHealthy *rolloutv1alpha1.HealthCheck
-	for i := range allHealthChecks {
-		if allHealthChecks[i].Status.Status != rolloutv1alpha1.HealthStatusHealthy {
-			notHealthy = &allHealthChecks[i]
-			break
-		}
-	}
-
-	if notHealthy != nil {
-		holdMsg := fmt.Sprintf("Bake paused: waiting for health check %s/%s to be Healthy (%s).",
-			notHealthy.Namespace, notHealthy.Name, notHealthy.Status.Status)
-		changed := false
-		if currentEntry.BakeHoldStartTime == nil {
-			currentEntry.BakeHoldStartTime = &metav1.Time{Time: now}
-			changed = true
-		}
-		if currentEntry.BakeStatusMessage == nil || *currentEntry.BakeStatusMessage != holdMsg {
-			currentEntry.BakeStatusMessage = &holdMsg
-			changed = true
-		}
-
-		// deployTimeout bounds how long the bake clock may stay stopped.
-		if rollout.Spec.DeployTimeout != nil {
-			deadline := currentEntry.BakeHoldStartTime.Time.Add(rollout.Spec.DeployTimeout.Duration)
-			if !now.Before(deadline) {
-				if meta.IsStatusConditionTrue(rollout.Status.Conditions, rolloutv1alpha1.RolloutBakeFailureDisabled) {
-					log.Info("Rollout is in recovery mode (BakeFailureDisabled=True); not failing despite bake hold exceeding deploy timeout")
-				} else {
-					log.Info("Health checks not Healthy within deployTimeout during bake, marking rollout as failed")
-					failMsg := "Health checks were not Healthy within deployTimeout during bake."
-					currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusFailed)
-					currentEntry.BakeStatusMessage = &failMsg
-					currentEntry.BakeEndTime = &metav1.Time{Time: now}
-					currentEntry.FailedHealthChecks = r.collectUnhealthyHealthChecks(allHealthChecks, errorCutoff, rollbackThreshold(rollout))
-					meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
-						Type:               rolloutv1alpha1.RolloutReady,
-						Status:             metav1.ConditionFalse,
-						LastTransitionTime: metav1.Now(),
-						Reason:             reasonBakeTimeFailed,
-						Message:            failMsg,
-					})
-					if r.Recorder != nil {
-						r.Recorder.Event(rollout, corev1.EventTypeWarning, reasonBakeTimeFailed, failMsg)
-					}
-					return ctrl.Result{}, r.Status().Update(ctx, rollout)
-				}
+			if !ok {
+				log.Info("The live read does not confirm the bake, looking again")
+				return ctrl.Result{RequeueAfter: time.Second}, nil
 			}
 		}
-
-		if changed {
-			if err := r.Status().Update(ctx, rollout); err != nil {
-				log.Error(err, "Failed to update rollout status")
-				return ctrl.Result{}, err
-			}
-		}
-		requeueAfter := r.calculateRequeueTime(rollout)
-		log.Info("Bake paused, waiting for health checks to be Healthy", "requeueAfter", requeueAfter)
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
-	}
-
-	// All selected checks are Healthy: resume the clock if it was stopped.
-	if currentEntry.BakeHoldStartTime != nil {
-		held := now.Sub(currentEntry.BakeHoldStartTime.Time)
-		if held < 0 {
-			held = 0
-		}
-		total := held
-		if currentEntry.BakeHeldDuration != nil {
-			total += currentEntry.BakeHeldDuration.Duration
-		}
-		currentEntry.BakeHeldDuration = &metav1.Duration{Duration: total}
-		currentEntry.BakeHoldStartTime = nil
-		resumeMsg := "Bake started, monitoring for errors."
-		currentEntry.BakeStatusMessage = &resumeMsg
-		if err := r.Status().Update(ctx, rollout); err != nil {
-			log.Error(err, "Failed to update rollout status")
+		out, why, err := r.releaseOutVia(ctx, r.liveClient(), rollout)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-		// The update refreshed rollout from the server response; re-point at the live entry.
-		currentEntry = &rollout.Status.History[0]
-	}
-
-	// Check if bake time has elapsed without errors
-	if rollout.Spec.BakeTime != nil {
-		if effectiveBakeElapsed(currentEntry, now) >= rollout.Spec.BakeTime.Duration {
-			// Bake time completed without errors - mark as succeeded
-			log.Info("Bake time completed successfully")
+		if out {
+			msg := "Bake completed (no bake time configured)."
+			if rollout.Spec.BakeTime != nil {
+				msg = "Bake time completed successfully (no errors within bake time)."
+			}
+			for _, j := range results {
+				if j.hc != nil && j.hc.Spec.Bake != nil {
+					msg = "Bake time completed successfully (no errors within bake time)."
+				}
+			}
+			log.Info("Every check is Baked and the release is out")
+			if currentEntry.BakeStartTime == nil {
+				currentEntry.BakeStartTime = &metav1.Time{Time: now}
+			}
 			currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusSucceeded)
-			currentEntry.BakeStatusMessage = k8sptr.To("Bake time completed successfully (no errors within bake time).")
+			currentEntry.BakeStatusMessage = &msg
 			currentEntry.BakeEndTime = &metav1.Time{Time: now}
-
 			meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
 				Type:               rolloutv1alpha1.RolloutReady,
 				Status:             metav1.ConditionTrue,
 				LastTransitionTime: metav1.Now(),
 				Reason:             reasonBakeTimePassed,
-				Message:            "Bake time completed successfully (no errors within bake time).",
+				Message:            msg,
 			})
-
-			// Emit event for successful bake time
 			if r.Recorder != nil {
-				r.Recorder.Event(rollout, corev1.EventTypeNormal, reasonBakeTimePassed, "Bake time completed successfully (no errors within bake time).")
+				r.Recorder.Event(rollout, corev1.EventTypeNormal, reasonBakeTimePassed, msg)
 			}
-
 			return ctrl.Result{}, r.Status().Update(ctx, rollout)
 		}
-	} else {
-		// No bake time configured - all checks are Healthy, so mark as succeeded
-		log.Info("No bake time configured, marking as succeeded")
-		currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusSucceeded)
-		currentEntry.BakeStatusMessage = k8sptr.To("Bake completed (no bake time configured).")
-		currentEntry.BakeEndTime = &metav1.Time{Time: now}
-
-		meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
-			Type:               rolloutv1alpha1.RolloutReady,
-			Status:             metav1.ConditionTrue,
-			LastTransitionTime: metav1.Now(),
-			Reason:             reasonBakeTimePassed,
-			Message:            "Bake completed (no bake time configured).",
-		})
-
-		return ctrl.Result{}, r.Status().Update(ctx, rollout)
+		holdMsg = "Bake complete, waiting for the release to be fully out: " + why
+		started = true
 	}
-
-	// Still waiting for bake time to complete - calculate requeue time
-	requeueAfter := r.calculateRequeueTime(rollout)
-
-	log.Info("Bake time in progress, waiting", "requeueAfter", requeueAfter)
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	if started || currentEntry.BakeStartTime != nil {
+		if currentEntry.BakeStartTime == nil {
+			currentEntry.BakeStartTime = &metav1.Time{Time: now}
+			if r.Recorder != nil {
+				r.Recorder.Event(rollout, corev1.EventTypeNormal, "BakeTimeStarted", "Bake time started, monitoring for errors.")
+			}
+			log.Info("A check started baking")
+		}
+		currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusInProgress)
+		msg := "Bake started, monitoring for errors."
+		if holdMsg != "" {
+			msg = holdMsg
+		}
+		currentEntry.BakeStatusMessage = &msg
+	}
+	if !equality.Semantic.DeepEqual(before, currentEntry) {
+		if err := r.Status().Update(ctx, rollout); err != nil {
+			log.Error(err, "Failed to update rollout status")
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
-// effectiveBakeElapsed is the time the bake clock has actually run: elapsed since
-// the bake started minus every period it was held (including a hold in progress).
+// effectiveBakeElapsed is the time the bake clock has run: since the bake started.
+// Nothing is subtracted; a Pending check does not stop it.
 func effectiveBakeElapsed(entry *rolloutv1alpha1.DeploymentHistoryEntry, now time.Time) time.Duration {
 	if entry.BakeStartTime == nil {
 		return 0
 	}
-	elapsed := now.Sub(entry.BakeStartTime.Time)
-	if entry.BakeHeldDuration != nil {
-		elapsed -= entry.BakeHeldDuration.Duration
+	return now.Sub(entry.BakeStartTime.Time)
+}
+
+func statusOrPending(s rolloutv1alpha1.HealthStatus) rolloutv1alpha1.HealthStatus {
+	if s == "" {
+		return rolloutv1alpha1.HealthStatusPending
 	}
-	if entry.BakeHoldStartTime != nil {
-		elapsed -= now.Sub(entry.BakeHoldStartTime.Time)
-	}
-	return elapsed
+	return s
 }
 
 // calculateRequeueTime calculates the appropriate requeue time based on bake time configuration
@@ -1765,32 +1860,17 @@ func (r *RolloutReconciler) calculateRequeueTime(rollout *rolloutv1alpha1.Rollou
 	// If bake hasn't started yet, calculate based on deployTimeout
 	if currentEntry.BakeStartTime == nil {
 		if rollout.Spec.DeployTimeout != nil {
-			requeueAfter := currentEntry.Timestamp.Time.Add(rollout.Spec.DeployTimeout.Duration).Sub(now) / 10
+			limit := rollout.Spec.DeployTimeout.Duration
+			if rollout.Spec.BakeTime != nil {
+				limit += rollout.Spec.BakeTime.Duration // the legacy deadline: bakeTime + deployTimeout
+			}
+			requeueAfter := currentEntry.Timestamp.Time.Add(limit).Sub(now) / 10
 			if requeueAfter <= 0 {
 				return 1 * time.Second
 			}
 			return requeueAfter
 		}
 		return 10 * time.Second
-	}
-
-	// Bake is held: poll for recovery, but wake in time for the deployTimeout deadline.
-	if currentEntry.BakeHoldStartTime != nil {
-		requeueAfter := 10 * time.Second
-		if rollout.Spec.DeployTimeout != nil {
-			untilDeadline := currentEntry.BakeHoldStartTime.Time.Add(rollout.Spec.DeployTimeout.Duration).Sub(now)
-			if untilDeadline < requeueAfter {
-				requeueAfter = untilDeadline
-			}
-		}
-		if requeueAfter <= 0 {
-			// Past the deadline in recovery mode: failure is suppressed, so poll slowly.
-			if meta.IsStatusConditionTrue(rollout.Status.Conditions, rolloutv1alpha1.RolloutBakeFailureDisabled) {
-				return 30 * time.Second
-			}
-			return 1 * time.Second
-		}
-		return requeueAfter
 	}
 
 	// Bake has started - calculate based on the remaining effective bake time
@@ -1850,11 +1930,11 @@ func (r *RolloutReconciler) handleRetryAnnotation(ctx context.Context, rollout *
 	now := metav1.Time{Time: r.now()}
 	deploying := rolloutv1alpha1.BakeStatusDeploying
 	current.LastRetryTimestamp = &now
+	// The retry is a new attempt of the same deployment.
+	current.Attempt++
 	current.BakeStatus = &deploying
 	current.BakeStatusMessage = nil
 	current.BakeStartTime = nil
-	current.BakeHoldStartTime = nil
-	current.BakeHeldDuration = nil
 	current.BakeEndTime = nil
 	current.FailedHealthChecks = nil
 
@@ -2025,9 +2105,6 @@ func (r *RolloutReconciler) getBakeStatusSummary(rollout *rolloutv1alpha1.Rollou
 		return readyWaitingForBakeSummary
 	case rolloutv1alpha1.BakeStatusInProgress:
 		if entry.BakeStartTime != nil {
-			if entry.BakeHoldStartTime != nil {
-				return "Bake paused, waiting for health checks to be Healthy"
-			}
 			elapsed := effectiveBakeElapsed(&entry, time.Now())
 			if rollout.Spec.BakeTime != nil {
 				remaining := rollout.Spec.BakeTime.Duration - elapsed
@@ -2070,8 +2147,6 @@ func (r *RolloutReconciler) resetFailedBakeStatus(ctx context.Context, rollout *
 	currentEntry.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusInProgress)
 	currentEntry.BakeStatusMessage = k8sptr.To("Bake time reset, retrying deployment.")
 	currentEntry.BakeStartTime = &metav1.Time{Time: r.now()}
-	currentEntry.BakeHoldStartTime = nil
-	currentEntry.BakeHeldDuration = nil
 	currentEntry.BakeEndTime = nil
 
 	meta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
@@ -2122,46 +2197,20 @@ func (r *RolloutReconciler) findRolloutsForHealthCheck(ctx context.Context, obj 
 	}
 
 	var requests []reconcile.Request
-	for _, rollout := range rolloutList.Items {
-		// Check if this rollout references the HealthCheck via label selector
-		if rollout.Spec.HealthCheckSelector != nil && rollout.Spec.HealthCheckSelector.GetSelector() != nil && (rollout.Spec.BakeTime != nil || rollout.Spec.DeployTimeout != nil) {
-			selector, err := metav1.LabelSelectorAsSelector(rollout.Spec.HealthCheckSelector.GetSelector())
-			if err != nil {
-				continue // Skip invalid selectors
-			}
-
-			// Check if the HealthCheck matches the selector
-			if selector.Matches(labels.Set(healthCheck.Labels)) {
-				// Check if the HealthCheck's namespace matches the namespace selector
-				var namespaceMatches bool
-				if rollout.Spec.HealthCheckSelector.GetNamespaceSelector() != nil {
-					namespaceSelector, err := metav1.LabelSelectorAsSelector(rollout.Spec.HealthCheckSelector.GetNamespaceSelector())
-					if err != nil {
-						continue // Skip invalid namespace selectors
-					}
-
-					// Get the namespace object to check its labels
-					namespace := &corev1.Namespace{}
-					if err := r.Get(ctx, client.ObjectKey{Name: healthCheck.Namespace}, namespace); err != nil {
-						continue // Skip if namespace not found
-					}
-
-					namespaceMatches = namespaceSelector.Matches(labels.Set(namespace.Labels))
-				} else {
-					// No namespace selector specified, only match if in same namespace
-					namespaceMatches = (rollout.Namespace == healthCheck.Namespace)
-				}
-
-				if namespaceMatches {
-					requests = append(requests, reconcile.Request{
-						NamespacedName: client.ObjectKey{
-							Namespace: rollout.Namespace,
-							Name:      rollout.Name,
-						},
-					})
-				}
-			}
+	for i := range rolloutList.Items {
+		rollout := &rolloutList.Items[i]
+		// A check with its own spec.bake is judged by the Rollout without bakeTime or
+		// deployTimeout, so its events must wake it too.
+		if rollout.Spec.BakeTime == nil && rollout.Spec.DeployTimeout == nil && healthCheck.Spec.Bake == nil {
+			continue
 		}
+		selected, err := healthCheckMatchesRollout(ctx, r.Client, healthCheck, rollout)
+		if err != nil || !selected {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: client.ObjectKey{Namespace: rollout.Namespace, Name: rollout.Name},
+		})
 	}
 
 	return requests

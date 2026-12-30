@@ -241,6 +241,8 @@ func main() {
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
 		Clock:  &controller.RealClock{},
+		// The decision that writes Succeeded is confirmed on live reads.
+		APIReader: mgr.GetAPIReader(),
 
 		ReleaseCandidates: releaseCandidates,
 	}).SetupWithManager(mgr); err != nil {
@@ -326,6 +328,21 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterApprovalPolicy")
 		os.Exit(1)
 	}
+	if err := (&controller.KStatusHealthReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Clock:  controller.RealClock{},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "KStatusHealth")
+		os.Exit(1)
+	}
+	if err := (&controller.ResourceHealthCheckReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ResourceHealthCheck")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if metricsCertWatcher != nil {
@@ -369,6 +386,7 @@ func requiredKinds() []client.Object {
 		&kuberikcomv1alpha1.Rollout{},
 		&kuberikcomv1alpha1.RolloutGate{},
 		&kuberikcomv1alpha1.HealthCheck{},
+		&kuberikcomv1alpha1.ResourceHealthCheck{},
 		&kuberikcomv1alpha1.RolloutSchedule{},
 		&kuberikcomv1alpha1.ClusterRolloutSchedule{},
 		&kuberikcomv1alpha1.RolloutDependency{},
