@@ -111,15 +111,23 @@ func reaches(sev rolloutv1alpha1.FailureSeverity, threshold rolloutv1alpha1.Roll
 	return false
 }
 
+// seenTime is when a failure was last seen: lastSeenTime, else firstSeenTime.
+func seenTime(f rolloutv1alpha1.HealthCheckFailure) time.Time {
+	if f.LastSeenTime != nil && !f.LastSeenTime.IsZero() {
+		return f.LastSeenTime.Time
+	}
+	return f.FirstSeenTime.Time
+}
+
 // verdictFor decides one failure. sev is already resolved (object annotation,
 // then the check's annotation, then Critical). A check error never rolls back;
-// a failure first seen before cutoff (the deploy or retry) is not this deploy's.
+// a failure not seen strictly after cutoff (the deploy or retry) is not this deploy's.
 func verdictFor(f rolloutv1alpha1.HealthCheckFailure, sev rolloutv1alpha1.FailureSeverity, threshold rolloutv1alpha1.RollbackSeverity, cutoff time.Time) rolloutv1alpha1.FailureVerdict {
 	v := rolloutv1alpha1.FailureVerdict{Source: f.Source, Kind: f.Kind, Severity: sev, Reason: f.Reason, Message: f.Message}
 	switch {
 	case f.Kind == rolloutv1alpha1.FailureKindCheckError:
 		v.Why = whyCheckErrorNever
-	case !f.FirstSeenTime.IsZero() && f.FirstSeenTime.Time.Before(cutoff):
+	case !seenTime(f).IsZero() && !seenTime(f).After(cutoff):
 		v.Why = whyPredatesDeploy
 	case reaches(sev, threshold):
 		v.RollsBack, v.Why = true, whyAtOrAboveThreshold
@@ -146,12 +154,40 @@ func recordVerdicts(rec *rolloutv1alpha1.FailedHealthCheck, hc *rolloutv1alpha1.
 		threshold = rolloutv1alpha1.RollbackSeverityCritical
 	}
 	hcSev, hcNote := severityFrom(hc.Annotations)
-	entries := append(slices.Clone(extra), hc.Status.Failures...)
+	// Only failures of this attempt: the record a check keeps accumulates (an old
+	// first-apply error, an earlier test), and none of it explains this failure. A
+	// failure counts when it was still being seen after the cutoff (lastSeenTime, else
+	// firstSeenTime): one first seen before a retry that keeps happening is its cause.
+	entries := slices.Clone(extra)
+	var dropped []rolloutv1alpha1.HealthCheckFailure
+	for _, f := range hc.Status.Failures {
+		if t := seenTime(f); t.IsZero() || t.After(cutoff) {
+			entries = append(entries, f)
+		} else {
+			dropped = append(dropped, f)
+		}
+	}
 	if len(entries) == 0 {
+		// The check failed after the cutoff but names nothing of this attempt: one
+		// unclassified entry says so. It is never harsher than what it stands for: the
+		// highest severity among the entries it replaces (unmarked is Critical), else
+		// the check's own (left empty here, resolved below).
+		var sev rolloutv1alpha1.FailureSeverity
+		for _, f := range dropped {
+			switch f.Severity {
+			case rolloutv1alpha1.FailureSeverityWarning:
+				if sev == "" {
+					sev = rolloutv1alpha1.FailureSeverityWarning
+				}
+			default:
+				sev = rolloutv1alpha1.FailureSeverityCritical
+			}
+		}
 		entries = []rolloutv1alpha1.HealthCheckFailure{{
-			Source: "HealthCheck " + hc.Namespace + "/" + hc.Name,
-			Kind:   rolloutv1alpha1.FailureKindUnclassified,
-			Reason: "Unclassified",
+			Source:   "HealthCheck " + hc.Namespace + "/" + hc.Name,
+			Kind:     rolloutv1alpha1.FailureKindUnclassified,
+			Reason:   "Unclassified",
+			Severity: sev,
 		}}
 	}
 	for _, e := range entries {
@@ -651,7 +687,7 @@ func rollbackMessage(plan *rollbackPlan) string {
 func deferredFailureCheck(checks []rolloutv1alpha1.HealthCheck, errorCutoff time.Time) *rolloutv1alpha1.HealthCheck {
 	for i := range checks {
 		hc := &checks[i]
-		if hc.Status.LastErrorTime != nil && !hc.Status.LastErrorTime.Time.Before(errorCutoff) &&
+		if hc.Status.LastErrorTime != nil && hc.Status.LastErrorTime.Time.After(errorCutoff) &&
 			hc.Status.FailuresDeferred && len(hc.Status.Failures) == 0 {
 			return hc
 		}

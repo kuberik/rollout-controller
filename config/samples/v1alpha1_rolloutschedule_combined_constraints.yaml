@@ -53,6 +53,8 @@ spec:
   releaseSourceRef:
     name: critical-service-source
   versionHistoryLimit: 20
+  # Deprecated: only the default bake time of checks without their own spec.bake;
+  # set bake: {time, timeout} on the health check instead.
   bakeTime: "1h"
   healthCheckSelector:
     matchLabels:

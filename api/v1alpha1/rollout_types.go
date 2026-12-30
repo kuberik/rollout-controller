@@ -61,6 +61,14 @@ type VersionInfo struct {
 	// +optional
 	Requires map[string]string `json:"requires,omitempty"`
 
+	// Patches is the tag of the release this one was built on. A release is marked as a
+	// patch by the release source (it comes with patch releases); this controller does not
+	// set it. Only its being non-empty is read here: spec.patches.bakePercent then applies
+	// to the bake of a deployment of this release.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Patches string `json:"patches,omitempty"`
+
 	// MetadataUnresolved is true when this release's OCI manifest could not be
 	// read, so Requires and the version fields say nothing about the image.
 	// A RolloutDependency blocks such a release rather than reading the absent
@@ -131,8 +139,25 @@ type ReleaseSourceReference struct {
 	Name string `json:"name"`
 }
 
+// PatchRollout is how a patch release rolls out (Rollout.spec.patches).
+type PatchRollout struct {
+	// BakePercent scales the bake length of a deployment whose release is a patch
+	// (history[].version.patches is set), as a percentage of the normal length: spec.bakeTime
+	// and every check's spec.bake.time. 25 bakes a patch for a quarter of the time. The scaled
+	// length is floored at a check's spec.bake.minTime; the timeout is never scaled. A release
+	// is marked as a patch by the release source, which comes with patch releases.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	BakePercent *int32 `json:"bakePercent,omitempty"`
+}
+
 // RolloutSpec defines the desired state of Rollout.
 type RolloutSpec struct {
+	// Patches sets how a release that is marked as a patch bakes (see PatchRollout).
+	// +optional
+	Patches *PatchRollout `json:"patches,omitempty"`
+
 	// ReleaseSourceRef names a release source (OCIReleaseSource or
 	// HTTPReleaseSource, kuberik.com, served by release-controller) in the same
 	// namespace that provides this Rollout's releases. When set (and the
@@ -179,6 +204,9 @@ type RolloutSpec struct {
 	// +optional
 	AvailableReleasesMinCount *int32 `json:"availableReleasesMinCount,omitempty"`
 
+	// Deprecated: use bake: {time, timeout} on the health check. It keeps working as the
+	// default bake time of every health check that has no spec.bake of its own.
+	//
 	// BakeTime specifies how long to wait after bake starts before marking as successful
 	// If no errors happen within the bake time, the rollout is baked successfully.
 	// If not specified, no bake time is enforced.
@@ -187,10 +215,16 @@ type RolloutSpec struct {
 	// +optional
 	BakeTime *metav1.Duration `json:"bakeTime,omitempty"`
 
+	// Deprecated: use bake: {time, timeout} on the health check. It keeps working as the
+	// default timeout of every health check that has no spec.bake of its own.
+	//
 	// DeployTimeout specifies the maximum time to wait for bake to start before marking as failed
 	// If bake doesn't start within deployTimeout (i.e., health checks don't become healthy),
 	// the rollout should be marked as failed.
 	// If not specified, the rollout will wait indefinitely for bake to start.
+	// For a check without its own spec.bake this is judged as the check's absolute timeout
+	// (the deadline for the whole bake, from the attempt's start) of bakeTime + deployTimeout,
+	// so a bake that takes bakeTime after a deployTimeout wait is still in time.
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$"
 	// +optional
@@ -650,14 +684,14 @@ type DeploymentHistoryEntry struct {
 	// +optional
 	BakeStartTime *metav1.Time `json:"bakeStartTime,omitempty"`
 
-	// BakeHoldStartTime is when the bake clock was stopped because a selected
-	// health check was not Healthy. It is nil while the bake clock is running.
+	// BakeHoldStartTime is kept for API compatibility and is never written: the bake
+	// rule no longer pauses the clock (see HealthCheck status.healthySince).
+	// Deprecated: unused.
 	// +optional
 	BakeHoldStartTime *metav1.Time `json:"bakeHoldStartTime,omitempty"`
 
-	// BakeHeldDuration is the total time the bake clock was stopped, excluding
-	// the hold in progress (see BakeHoldStartTime). Held time does not count
-	// toward the bake time.
+	// BakeHeldDuration is kept for API compatibility and is never written: the bake
+	// rule no longer pauses the clock. Deprecated: unused.
 	// +optional
 	BakeHeldDuration *metav1.Duration `json:"bakeHeldDuration,omitempty"`
 
@@ -670,6 +704,14 @@ type DeploymentHistoryEntry struct {
 	// This field is populated when bake fails due to health check errors.
 	// +optional
 	FailedHealthChecks []FailedHealthCheck `json:"failedHealthChecks,omitempty"`
+
+	// Attempt counts the tries of THIS deployment: 1 when the entry is created (a deploy, an
+	// AutoRollback deploy, a force deploy, ...), raised by one on each retry of the entry. A try is
+	// identified by the pair (id, attempt) and tries are ordered lexicographically on it: a new
+	// deployment starts again at attempt 1 and is later than every try of the deployments before it.
+	// It is written in the same update as the deploy or retry.
+	// +optional
+	Attempt int64 `json:"attempt,omitempty"`
 
 	// LastRetryTimestamp is the time when a retry was most recently requested for this deployment.
 	// When set, downstream controllers (health checks, kruise rollout step gates) use this as a

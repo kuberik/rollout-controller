@@ -19,10 +19,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	"github.com/kuberik/rollout-controller/pkg/healthcheck/observation"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -91,6 +93,7 @@ func (r *HelmReleaseHealthReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return w.updateHealthCheckStatus(ctx, healthCheck, rolloutv1alpha1.HealthStatusPending, fmt.Sprintf("Cannot read HelmRelease %s: %v", key, err), nil)
 	}
 
+	ctx = withObserved(ctx, helmObserved(hr))
 	status, msg, errTime := evaluateHelmRelease(hr)
 	if status == rolloutv1alpha1.HealthStatusHealthy {
 		if src, ok := helmReleaseChartRefSource(hr); ok {
@@ -220,6 +223,15 @@ func evaluateHelmRelease(hr *unstructured.Unstructured) (rolloutv1alpha1.HealthS
 		return rolloutv1alpha1.HealthStatusUnhealthy, fmt.Sprintf("HelmRelease %s: %s", ready.Reason, ready.Message), ready.LastTransitionTime
 	case string(metav1.ConditionTrue):
 	default:
+		// A periodic reconcile of an already installed release (Reconciling=True, Ready
+		// Unknown) is not a change: the attempted revision is the one installed.
+		if rec, ok := conds["Reconciling"]; ok && rec.Status == string(metav1.ConditionTrue) &&
+			rec.ObservedGeneration >= hr.GetGeneration() {
+			if att, inst := helmReleaseAttempted(hr), helmReleaseHistoryChartVersion(hr); att != "" && inst != "" &&
+				revisionVersion(att) == revisionVersion(inst) {
+				return rolloutv1alpha1.HealthStatusHealthy, "HelmRelease is re-reconciling the installed revision", nil
+			}
+		}
 		return rolloutv1alpha1.HealthStatusPending, "HelmRelease readiness is unknown: " + ready.Message, nil
 	}
 
@@ -270,8 +282,34 @@ func (r *HelmReleaseHealthReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	hr := &unstructured.Unstructured{}
 	hr.SetGroupVersionKind(helmReleaseGVK)
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&rolloutv1alpha1.HealthCheck{}).
+		For(&rolloutv1alpha1.HealthCheck{}, healthCheckChanges()).
 		Watches(hr, handler.EnqueueRequestsFromMapFunc(r.findHealthChecksForHelmRelease)).
 		Named("helmreleasehealth").
 		Complete(r)
+}
+
+// helmObserved is the identity of a HelmRelease-class check: the installed chart version,
+// the generation Ready was written for, and the newest history entry's Helm release
+// version and digest (an upgrade that keeps the chart version: changed values, a
+// re-pushed chart, a forced upgrade, is one).
+func helmObserved(hr *unstructured.Unstructured) *bake.Observed {
+	var readyGen int64
+	if c, ok := helmConditions(hr)["Ready"]; ok {
+		readyGen = c.ObservedGeneration
+	}
+	var relVersion, relDigest string
+	if hist, _, _ := unstructured.NestedSlice(hr.Object, "status", "history"); len(hist) > 0 {
+		if h0, ok := hist[0].(map[string]interface{}); ok {
+			if v, ok := h0["version"]; ok {
+				relVersion = fmt.Sprint(v)
+			}
+			relDigest, _, _ = unstructured.NestedString(h0, "digest")
+		}
+	}
+	return &bake.Observed{Noun: "changes", Members: []string{
+		"revision=" + helmReleaseHistoryChartVersion(hr),
+		"generation=" + strconv.FormatInt(readyGen, 10),
+		"release=" + relVersion,
+		"digest=" + relDigest,
+	}}
 }

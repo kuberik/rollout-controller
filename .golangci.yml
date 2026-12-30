@@ -42,6 +42,9 @@ linters:
           - dupl
           - lll
         path: internal/*
+      - linters:
+          - lll
+        path: pkg/*
       # Tests repeat literal reasons and names on purpose; keep them readable.
       - linters:
           - goconst
@@ -54,6 +57,18 @@ linters:
           - gocyclo
         path: internal/controller/rollout_controller\.go
         text: of func `\(\*RolloutReconciler\)\.(Reconcile|reconcile|deployRelease|parseOCIManifest|handleBakeTime)` is high
+      # The bake rule and its reference judge are one decision table each; splitting
+      # them would scatter the rule.
+      - linters:
+          - gocyclo
+        path: pkg/bake/
+        text: of func `(EvaluateFor|refJudge)` is high
+      # spec.bakeTime and spec.deployTimeout are deprecated but still read as the
+      # default bake of checks without spec.bake. Result.Requeue is how a lost status
+      # write starts the reconcile over at once.
+      - linters:
+          - staticcheck
+        text: 'SA1019: .*(\.(BakeTime|DeployTimeout)|Result\)\.Requeue) is deprecated'
       # Deprecated Rollout fields that are still referenced until they are removed:
       #   AvailableReleases, ReleaseCandidates, GatedReleaseCandidates: shapeReleaseStatus
       #     clears them on every reconcile, and the tests assert they stay empty.
