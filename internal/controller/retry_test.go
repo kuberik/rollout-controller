@@ -174,11 +174,16 @@ var _ = Describe("Rollout retry annotation", func() {
 		Expect(fetched.Status.History[0].LastRetryTimestamp).NotTo(BeNil())
 	})
 
-	It("end-to-end: failed rollout → retry → health check reset → bake resumes", func() {
+	It("end-to-end: failed rollout → retry → the old failure no longer counts and the bake resumes", func() {
 		seedFailedHistory()
+		Expect(k8sClient.Get(ctx, key, rollout)).To(Succeed())
+		rollout.Spec.HealthCheckSelector = &rolloutv1alpha1.HealthCheckSelectorConfig{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "retry-app"}},
+		}
+		Expect(k8sClient.Update(ctx, rollout)).To(Succeed())
 
 		hc := &rolloutv1alpha1.HealthCheck{
-			ObjectMeta: metav1.ObjectMeta{Name: "hc", Namespace: namespace},
+			ObjectMeta: metav1.ObjectMeta{Name: "hc", Namespace: namespace, Labels: map[string]string{"app": "retry-app"}},
 			Spec:       rolloutv1alpha1.HealthCheckSpec{Class: k8sptr.To("kustomization")},
 		}
 		Expect(k8sClient.Create(ctx, hc)).To(Succeed())
@@ -199,14 +204,14 @@ var _ = Describe("Rollout retry annotation", func() {
 		Expect(*rolloutAfter.Status.History[0].BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusDeploying))
 		Expect(rolloutAfter.Status.History[0].LastRetryTimestamp).NotTo(BeNil())
 
-		hcReconciler := &HealthCheckReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Clock: fakeClock}
-		_, err := hcReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: hc.Name, Namespace: namespace}})
+		// Nothing resets the check: the error is older than the retry, which is
+		// all the bake needs to know, so the retried attempt is not failed by it.
+		_, err := reconciler.handleBakeTime(ctx, namespace, rolloutAfter)
 		Expect(err).NotTo(HaveOccurred())
-
+		Expect(*rolloutAfter.Status.History[0].BakeStatus).NotTo(Equal(rolloutv1alpha1.BakeStatusFailed))
 		hcAfter := &rolloutv1alpha1.HealthCheck{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: hc.Name, Namespace: namespace}, hcAfter)).To(Succeed())
-		Expect(hcAfter.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusPending))
-		Expect(hcAfter.Status.LastErrorTime).To(BeNil())
+		Expect(hcAfter.Status.LastErrorTime).NotTo(BeNil(), "the witness is not cleared")
 	})
 
 	It("supports multiple retry cycles — retry, fail again, retry, succeed", func() {

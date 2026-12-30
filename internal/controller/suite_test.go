@@ -84,6 +84,7 @@ var _ = BeforeSuite(func() {
 			filepath.Join("..", "..", "vendir", "kustomizations"),
 			filepath.Join("testdata", "release-catalogue-crds"),
 			filepath.Join("testdata", "helmrelease-crds"),
+			filepath.Join("testdata", "kruise-crds"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}

@@ -23,6 +23,7 @@ import (
 	k8sptr "k8s.io/utils/ptr"
 
 	rolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 )
 
 // The bake succeeds only when every selected health check is Healthy at the end.
@@ -44,6 +45,8 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 
 	setHealth := func(status rolloutv1alpha1.HealthStatus) {
 		Expect(k8sClient.Get(ctx, healthCheckKey(healthCheck), healthCheck)).To(Succeed())
+		// What a provider writes: the health history a bake counts from.
+		bake.Observe(&healthCheck.Status, status, nil, fakeClock.Now(), time.Time{})
 		healthCheck.Status.Status = status
 		healthCheck.Status.LastChangeTime = &metav1.Time{Time: fakeClock.Now()}
 		Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
@@ -107,52 +110,37 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		Expect(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})).To(Succeed())
 	})
 
-	It("holds completion while a check is Pending and completes after bakeTime plus the held time", func() {
+	It("does not stop the bake clock for a Pending check: it waits for it, and completes at once on recovery", func() {
 		seed(&metav1.Duration{Duration: bakeTime}, nil, false)
 
 		fakeClock.Add(2 * time.Minute)
 		setHealth(rolloutv1alpha1.HealthStatusPending)
 		e := step()
 		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
-		Expect(e.BakeHoldStartTime).NotTo(BeNil())
-		Expect(e.BakeHoldStartTime.Time).To(Equal(fakeClock.Now()))
-		Expect(*e.BakeStatusMessage).To(Equal("Bake paused: waiting for health check " + namespace + "/bh-hc to be Healthy (Pending)."))
+		Expect(*e.BakeStatusMessage).To(Equal("Waiting for health check " + namespace + "/bh-hc to be Healthy (Pending)."))
 
-		By("passing the original bake end while held does not complete")
+		By("passing the original bake end while Pending does not complete")
 		fakeClock.Add(10 * time.Minute)
-		e = step()
-		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
+		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
 
-		By("recovering resumes the clock with 3 minutes still to bake")
+		By("recovering: the clock never stopped, so the bake is over")
 		setHealth(rolloutv1alpha1.HealthStatusHealthy)
-		e = step()
-		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
-		Expect(e.BakeHoldStartTime).To(BeNil())
-		Expect(e.BakeHeldDuration.Duration).To(Equal(10 * time.Minute))
-		Expect(*e.BakeStatusMessage).To(Equal("Bake started, monitoring for errors."))
-
-		fakeClock.Add(3 * time.Minute)
-		e = step()
-		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
+		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
 	})
 
-	It("does not count held time: completes exactly at start + bakeTime + held, not before", func() {
+	It("a Pending stretch in the middle delays nothing: completes exactly at healthySince + bakeTime", func() {
 		seed(&metav1.Duration{Duration: bakeTime}, nil, false)
 
 		fakeClock.Add(1 * time.Minute)
 		setHealth(rolloutv1alpha1.HealthStatusPending)
 		step()
-		fakeClock.Add(4 * time.Minute)
-		setHealth(rolloutv1alpha1.HealthStatusHealthy)
-		e := step()
-		Expect(e.BakeHeldDuration.Duration).To(Equal(4 * time.Minute))
-		// start + bakeTime + held = start + 9m; now = start + 5m
 		fakeClock.Add(4*time.Minute - time.Second)
+		setHealth(rolloutv1alpha1.HealthStatusHealthy)
 		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
 		fakeClock.Add(time.Second)
-		e = step()
+		e := step()
 		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
-		Expect(e.BakeEndTime.Time).To(Equal(bakeStart.Add(bakeTime + 4*time.Minute)))
+		Expect(e.BakeEndTime.Time).To(Equal(bakeStart.Add(bakeTime)))
 	})
 
 	It("fails when the hold outlasts deployTimeout and lists the Pending check", func() {
@@ -161,12 +149,13 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		fakeClock.Add(time.Minute)
 		setHealth(rolloutv1alpha1.HealthStatusPending)
 		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
-		fakeClock.Add(7*time.Minute - time.Second)
+		fakeClock.Add(10 * time.Minute) // exactly the deadline: deploy (bakeStart-1m) + bakeTime 5m + timeout 7m = bakeStart+11m; not past it
 		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
 		fakeClock.Add(time.Second)
 		e := step()
 		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusFailed))
-		Expect(*e.BakeStatusMessage).To(Equal("Health checks were not Healthy within deployTimeout during bake."))
+		// The check was Healthy (its clock set at the seed) and did not finish its bake before the deadline
+		Expect(*e.BakeStatusMessage).To(MatchRegexp(`^HealthCheck .*/bh-hc did not finish its 5m bake before the 12m timeout\. Its clock restarted, last at \d\d:\d\d:\d\d UTC( \(.*\))?\.$`))
 		Expect(e.BakeEndTime).NotTo(BeNil())
 		Expect(e.FailedHealthChecks).To(HaveLen(1))
 		Expect(e.FailedHealthChecks[0].Name).To(Equal("bh-hc"))
@@ -176,7 +165,7 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		Expect(ready.Reason).To(Equal("BakeTimeFailed"))
 	})
 
-	It("does not fail on the hold deadline in recovery mode", func() {
+	It("does not fail on the timeout in recovery mode", func() {
 		seed(&metav1.Duration{Duration: bakeTime}, &metav1.Duration{Duration: 7 * time.Minute}, true)
 
 		setHealth(rolloutv1alpha1.HealthStatusPending)
@@ -184,7 +173,51 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		fakeClock.Add(20 * time.Minute)
 		e := step()
 		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
-		Expect(e.BakeHoldStartTime).NotTo(BeNil())
+	})
+
+	// a rollback (recovery mode) whose check kept failing after the cutoff
+	// and was repaired later must still complete. The error is a witness (it stays
+	// on the check), so in recovery mode it restarts the bake instead of failing or
+	// blocking it: the check bakes from the error on.
+	It("completes a recovery attempt once the check recovered from an error after the cutoff", func() {
+		seed(&metav1.Duration{Duration: bakeTime}, nil, true)
+
+		By("the check keeps failing after the cutoff (failed apply still broken)")
+		fakeClock.Add(time.Minute)
+		setHealth(rolloutv1alpha1.HealthStatusUnhealthy)
+		Expect(k8sClient.Get(ctx, healthCheckKey(healthCheck), healthCheck)).To(Succeed())
+		errAt := fakeClock.Now()
+		healthCheck.Status.LastErrorTime = &metav1.Time{Time: errAt}
+		Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
+		fakeClock.Add(time.Minute)
+		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress), "recovery: no failure")
+
+		By("repaired: Healthy again, lastErrorTime stays")
+		fakeClock.Add(time.Minute)
+		setHealth(rolloutv1alpha1.HealthStatusHealthy)
+		Expect(k8sClient.Get(ctx, healthCheckKey(healthCheck), healthCheck)).To(Succeed())
+		healthCheck.Status.LastEvaluatedTime = &metav1.Time{Time: fakeClock.Now()}
+		Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
+		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress), "still baking")
+
+		By("a full bake time after the repair it succeeds")
+		fakeClock.Add(bakeTime + time.Second)
+		healthCheck.Status.LastEvaluatedTime = &metav1.Time{Time: fakeClock.Now()}
+		Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
+		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
+		Expect(k8sClient.Get(ctx, healthCheckKey(healthCheck), healthCheck)).To(Succeed())
+		Expect(healthCheck.Status.LastErrorTime.Time).To(Equal(errAt), "the witness is untouched")
+	})
+
+	It("still fails a normal attempt on an error after the cutoff even after the check recovered", func() {
+		seed(&metav1.Duration{Duration: bakeTime}, nil, false)
+		fakeClock.Add(time.Minute)
+		Expect(k8sClient.Get(ctx, healthCheckKey(healthCheck), healthCheck)).To(Succeed())
+		healthCheck.Status.LastErrorTime = &metav1.Time{Time: fakeClock.Now()}
+		Expect(k8sClient.Status().Update(ctx, healthCheck)).To(Succeed())
+		fakeClock.Add(time.Minute)
+		setHealth(rolloutv1alpha1.HealthStatusHealthy)
+		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusFailed))
 	})
 
 	It("with no bakeTime holds while a check is Pending and completes once Healthy", func() {
@@ -213,7 +246,9 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		seed(&metav1.Duration{Duration: bakeTime}, nil, false)
 		Expect(k8sClient.Delete(ctx, healthCheck)).To(Succeed())
 
-		fakeClock.Add(bakeTime - time.Second)
+		// With no checks the bake time runs from the start of the attempt (the deploy,
+		// one minute before the seeded bake start).
+		fakeClock.Add(bakeTime - time.Minute - time.Second)
 		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusInProgress))
 		fakeClock.Add(time.Second)
 		Expect(*step().BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
@@ -235,66 +270,6 @@ var _ = Describe("Bake completion requires Healthy health checks", func() {
 		Expect(e.BakeStartTime).NotTo(BeNil())
 		Expect(*e.BakeStatus).To(Equal(rolloutv1alpha1.BakeStatusSucceeded))
 		Expect(e.BakeEndTime).NotTo(BeNil())
-	})
-
-	holdFields := func(e *rolloutv1alpha1.DeploymentHistoryEntry) {
-		e.BakeStatus = k8sptr.To(rolloutv1alpha1.BakeStatusFailed)
-		e.BakeHoldStartTime = &metav1.Time{Time: fakeClock.Now()}
-		e.BakeHeldDuration = &metav1.Duration{Duration: time.Minute}
-	}
-
-	It("clears the hold fields on retry", func() {
-		seed(&metav1.Duration{Duration: bakeTime}, nil, false)
-		patchEntry(holdFields)
-		Expect(k8sClient.Get(ctx, key, rollout)).To(Succeed())
-		rollout.Annotations = map[string]string{rolloutv1alpha1.RetryAnnotation: "true"}
-		Expect(k8sClient.Update(ctx, rollout)).To(Succeed())
-		Expect(reconciler.handleRetryAnnotation(ctx, rollout, testLogger())).To(Succeed())
-		Expect(k8sClient.Get(ctx, key, rollout)).To(Succeed())
-		Expect(rollout.Status.History[0].BakeHoldStartTime).To(BeNil())
-		Expect(rollout.Status.History[0].BakeHeldDuration).To(BeNil())
-	})
-
-	It("clears the hold fields when resetting a failed bake", func() {
-		seed(&metav1.Duration{Duration: bakeTime}, nil, false)
-		patchEntry(holdFields)
-		Expect(k8sClient.Get(ctx, key, rollout)).To(Succeed())
-		Expect(reconciler.resetFailedBakeStatus(ctx, rollout)).To(Succeed())
-		Expect(k8sClient.Get(ctx, key, rollout)).To(Succeed())
-		Expect(rollout.Status.History[0].BakeHoldStartTime).To(BeNil())
-		Expect(rollout.Status.History[0].BakeHeldDuration).To(BeNil())
-	})
-
-	Describe("requeue while the bake is held", func() {
-		heldRollout := func(dt *metav1.Duration, recovery bool) *rolloutv1alpha1.Rollout {
-			r := &rolloutv1alpha1.Rollout{Spec: rolloutv1alpha1.RolloutSpec{DeployTimeout: dt}}
-			r.Status.History = []rolloutv1alpha1.DeploymentHistoryEntry{{
-				BakeStartTime:     &metav1.Time{Time: fakeClock.Now().Add(-time.Hour)},
-				BakeHoldStartTime: &metav1.Time{Time: fakeClock.Now()},
-			}}
-			if recovery {
-				meta.SetStatusCondition(&r.Status.Conditions, metav1.Condition{
-					Type: rolloutv1alpha1.RolloutBakeFailureDisabled, Status: metav1.ConditionTrue, Reason: "Recovery",
-				})
-			}
-			return r
-		}
-
-		It("polls every 10s at most, shrinks to the deadline, and floors at 1s", func() {
-			Expect(reconciler.calculateRequeueTime(heldRollout(nil, false))).To(Equal(10 * time.Second))
-			Expect(reconciler.calculateRequeueTime(heldRollout(&metav1.Duration{Duration: time.Hour}, false))).To(Equal(10 * time.Second))
-			dt := &metav1.Duration{Duration: 4 * time.Second}
-			Expect(reconciler.calculateRequeueTime(heldRollout(dt, false))).To(Equal(4 * time.Second))
-			r := heldRollout(dt, false)
-			fakeClock.Add(4 * time.Second)
-			Expect(reconciler.calculateRequeueTime(r)).To(Equal(time.Second))
-		})
-
-		It("backs off to 30s past the deadline in recovery mode", func() {
-			r := heldRollout(&metav1.Duration{Duration: 4 * time.Second}, true)
-			fakeClock.Add(time.Minute)
-			Expect(reconciler.calculateRequeueTime(r)).To(Equal(30 * time.Second))
-		})
 	})
 })
 
